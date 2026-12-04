@@ -266,7 +266,12 @@ bool TryReadAroundGpuWritesAhead(uint64_t vaddr, void* data, uint64_t size, cons
 			return false;
 		}
 	}
-	if (!GetGpuResources().GetBufferCache().NoGpuBytesNow(vaddr, size)) {
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (!buffers.NoGpuBytesNow(vaddr, size)) {
+		if (buffers.TryReadAheadMirrored(vaddr, data, size)) {
+			g_ahead_around.read.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
 		g_ahead_around.gpu_bytes.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}

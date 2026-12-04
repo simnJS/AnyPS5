@@ -197,6 +197,7 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size) const noexcept;
 	struct ReadbackBulkStore {
 		uint64_t begin;
 		uint64_t size;
@@ -446,6 +447,7 @@ private:
 	void WriteWaitLabel(uint64_t address, uint32_t value);
 	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
+		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
 		if (!m_wait_labels.empty()) {
 			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
@@ -676,6 +678,48 @@ private:
 	std::vector<uint32_t>          m_mirror_free_slots;
 	std::unique_ptr<Buffer>        m_mirror;
 	uint64_t                       m_mirror_uses      = 0;
+	static constexpr size_t        AheadMirrorSlots   = MaxMirrorLines;
+	static constexpr size_t        AheadMirrorProbes  = 8;
+	static constexpr size_t        AheadMirrorRequestCapacity = 512;
+	struct AheadMirrorEntry {
+		std::atomic<uint64_t> seq {0};
+		uint64_t              line = 0;
+		uint32_t              slot = 0;
+		uint64_t              copy_tick = 0;
+		uint64_t              write_epoch = 0;
+	};
+	struct AheadMirrorRequests {
+		std::array<uint64_t, AheadMirrorRequestCapacity> lines {};
+		std::atomic<uint32_t>                            head {0};
+		std::atomic<uint32_t>                            tail {0};
+		void Push(uint64_t line) noexcept {
+			const auto t = tail.load(std::memory_order_relaxed);
+			const auto h = head.load(std::memory_order_acquire);
+			if (t - h >= AheadMirrorRequestCapacity) {
+				return;
+			}
+			lines[t % AheadMirrorRequestCapacity] = line;
+			tail.store(t + 1, std::memory_order_release);
+		}
+		[[nodiscard]] bool Pop(uint64_t& line) noexcept {
+			const auto h = head.load(std::memory_order_relaxed);
+			const auto t = tail.load(std::memory_order_acquire);
+			if (h == t) {
+				return false;
+			}
+			line = lines[h % AheadMirrorRequestCapacity];
+			head.store(h + 1, std::memory_order_release);
+			return true;
+		}
+	};
+	std::unique_ptr<AheadMirrorEntry[]> m_ahead_mirror_table = std::make_unique<AheadMirrorEntry[]>(AheadMirrorSlots);
+	mutable AheadMirrorRequests         m_ahead_mirror_requests {};
+	std::atomic<const uint8_t*>         m_ahead_mirror_mapped {nullptr};
+	std::atomic<uint64_t>               m_ahead_write_epoch {1};
+	std::atomic<uint64_t>               m_ahead_mirror_active {0};
+	void PublishAheadMirrorLine(uint64_t line, uint32_t slot, uint64_t copy_tick, uint64_t write_epoch) noexcept;
+	void InvalidateAheadMirrorLine(uint64_t line) noexcept;
+	void InvalidateAheadMirror(uint64_t vaddr, uint64_t size) noexcept;
 	StreamBuffer                                      m_staging_buffer;
 	struct UploadBatch;
 	bool                                              m_upload_batching   = false;
