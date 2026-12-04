@@ -19,6 +19,7 @@ public:
 		std::vector<uint64_t>   follower_pages;
 		std::atomic<bool>       copied {false};
 		std::atomic<bool>       released {false};
+		std::atomic<bool>       superseded {false};
 	};
 
 	using Ticket = std::shared_ptr<Request>;

@@ -1547,6 +1547,9 @@ uint64_t BufferCache::FindInFlightReadback(uint64_t begin, uint64_t end,
 	for (const auto& readback: m_inflight_readbacks) {
 		if (readback.begin < end && begin < readback.end) {
 			if (readback.publication) {
+				if (readback.publication->superseded.load(std::memory_order_acquire)) {
+					continue;
+				}
 				if (std::find(publications.begin(), publications.end(), readback.publication) == publications.end()) {
 					publications.push_back(readback.publication);
 				}
@@ -3004,10 +3007,21 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 	     m_texture_cache.IsRegionRegistered(address, size))) {
 		return false;
 	}
+	std::vector<ReadbackPublication::Ticket> publications;
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
-		if (!m_inflight_readbacks.empty() && InFlightReadbackTick(address, address + size) != 0) {
+		if (!m_inflight_readbacks.empty() &&
+		    FindInFlightReadback(address, address + size, publications) != 0) {
 			return false;
+		}
+	}
+	if (!publications.empty()) {
+		for (const auto& publication: publications) {
+			publication->copied.wait(false, std::memory_order_acquire);
+		}
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		for (const auto& publication: publications) {
+			publication->superseded.store(true, std::memory_order_release);
 		}
 	}
 	WriteStreamLabel(address, data, size);

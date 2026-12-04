@@ -27,6 +27,7 @@
 #include <semaphore>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -35,9 +36,47 @@ using namespace Libs::Graphics;
 namespace Libs::Graphics {
 
 struct BufferCacheTestAccess {
+	using ReadbackQueueRead = BufferCache::ReadbackQueueRead;
+
 	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
 		cache.DiscardGpuWrites(address, size);
 	}
+	static bool StartReadbackQueueRead(BufferCache& cache, uint64_t vaddr, uint64_t size,
+	                                   uint64_t pages_begin, uint64_t pages_end, ReadbackQueueRead& read) {
+		return cache.StartReadbackQueueRead(vaddr, size, pages_begin, pages_end, read, false);
+	}
+	static void FinishReadbackQueueRead(BufferCache& cache, ReadbackQueueRead& read) {
+		cache.FinishReadbackQueueRead(read, nullptr, 0, 0);
+	}
+	static void CompleteReadbackQueueRelease(BufferCache& cache, uint64_t vaddr, uint64_t size,
+	                                         uint64_t pages_begin, uint64_t pages_end,
+	                                         ReadbackQueueRead& read) {
+		cache.CompleteReadbackQueueRelease(vaddr, size, pages_begin, pages_end, false, read.slot,
+		                                   read.publication, read.recorded, read.batch_id, read.followers);
+	}
+	static bool HasActiveInFlightPublication(const BufferCache& cache, uint64_t begin, uint64_t end) {
+		std::vector<ReadbackPublication::Ticket> publications;
+		std::lock_guard lock(cache.m_readback_state_mutex);
+		return cache.FindInFlightReadback(begin, end, publications) != 0 || !publications.empty();
+	}
+	struct ScopedMainQueueInFlight {
+		BufferCache& cache;
+		uint64_t     batch_id;
+
+		ScopedMainQueueInFlight(BufferCache& cache_ref, uint64_t begin, uint64_t end, uint64_t tick)
+		    : cache(cache_ref), batch_id(0xdeadbeefcafebabeull) {
+			std::lock_guard lock(cache.m_readback_state_mutex);
+			cache.m_inflight_readbacks.push_back({begin, end, tick, batch_id, {}});
+		}
+		~ScopedMainQueueInFlight() {
+			std::lock_guard lock(cache.m_readback_state_mutex);
+			std::erase_if(cache.m_inflight_readbacks, [this](const BufferCache::InFlightReadback& readback) {
+				return readback.batch_id == batch_id && !readback.publication;
+			});
+		}
+		ScopedMainQueueInFlight(const ScopedMainQueueInFlight&)            = delete;
+		ScopedMainQueueInFlight& operator=(const ScopedMainQueueInFlight&) = delete;
+	};
 };
 
 }
@@ -613,6 +652,7 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 	const auto label_overwritten = block + 32;
 	const auto label_adjacent = block + 64;
 	const char* failure = nullptr;
+	std::string inflight_failure;
 
 	{
 		RenderContext renderer(graphics);
@@ -721,6 +761,125 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 			}
 		}
 		BufferCacheTestAccess::DiscardGpuWrites(buffers, block, 68);
+		if (failure == nullptr) {
+			const auto null_tick = scheduler.CurrentTick();
+			{
+				const BufferCacheTestAccess::ScopedMainQueueInFlight main_inflight(
+				    buffers, label32, label32 + sizeof(uint32_t), null_tick);
+				Require(!buffers.WriteGpuLabel(label32, &dummy, sizeof(uint32_t)),
+				        "WriteGpuLabel accepted a main-queue in-flight readback without a publication");
+			}
+			if (graphics.readback_queue) {
+				const auto inflight_block = block + 0x8000u;
+				const auto pages_begin    = Common::AlignDown(inflight_block, TRACKER_PAGE_SIZE);
+				const auto pages_end      = Common::AlignUp(inflight_block + 64u, TRACKER_PAGE_SIZE);
+				try {
+					(void)buffers.ObtainRange(inflight_block, 64, true, true);
+					buffers.FillBuffer(inflight_block, 64, FillPattern, false);
+					buffers.CommitWriteTicks();
+
+					TimelineGate readback_gate(graphics.device);
+					SubmitInfo   fill_submit;
+					fill_submit.AddWait(readback_gate.Handle(), ProducerSignal);
+					const auto tick_fill = scheduler.CurrentTick();
+					scheduler.Flush(fill_submit);
+
+					const auto submit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (scheduler.SubmittedTick() < tick_fill &&
+					       std::chrono::steady_clock::now() < submit_deadline) {
+						std::this_thread::yield();
+					}
+					Require(scheduler.SubmittedTick() >= tick_fill,
+					        "fill submission did not reach SubmittedTick");
+
+					buffers.FillBuffer(block + 64, sizeof(OverwritePattern), OverwritePattern, false);
+					const auto tick_before_label = scheduler.CurrentTick();
+
+					BufferCacheTestAccess::ReadbackQueueRead queue_read;
+					Require(BufferCacheTestAccess::StartReadbackQueueRead(
+					            buffers, inflight_block, 64, pages_begin, pages_end, queue_read) &&
+					            queue_read.slot != nullptr && queue_read.publication != nullptr,
+					        "could not start copy-queue readback for in-flight WriteGpuLabel test");
+					Require(buffers.IsRegionGpuModified(inflight_block, sizeof(Value32)),
+					        "page must remain GPU-modified while copy-queue readback is in flight");
+
+					std::binary_semaphore release_gate(0);
+					struct ThreadCleanup {
+						TimelineGate&          gate;
+						std::binary_semaphore& release;
+						std::atomic<bool>      signaled {false};
+						std::thread            worker;
+						std::thread            releaser;
+						~ThreadCleanup() {
+							if (!signaled.load(std::memory_order_acquire)) gate.Signal(ProducerSignal);
+							release.release();
+							if (releaser.joinable()) releaser.join();
+							if (worker.joinable()) worker.join();
+						}
+					} threads {readback_gate, release_gate};
+
+					threads.worker = std::thread([&] {
+						BufferCacheTestAccess::FinishReadbackQueueRead(buffers, queue_read);
+						release_gate.acquire();
+						BufferCacheTestAccess::CompleteReadbackQueueRelease(
+						    buffers, inflight_block, 64, pages_begin, pages_end, queue_read);
+					});
+					threads.releaser = std::thread([&] {
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						readback_gate.Signal(ProducerSignal);
+						threads.signaled.store(true, std::memory_order_release);
+					});
+
+					producer.ReleaseMem(1, 0, reinterpret_cast<void*>(inflight_block), Value32, 0, false);
+					if (threads.releaser.joinable()) threads.releaser.join();
+
+					const auto pending_inflight = scheduler.FindPendingLabel(inflight_block, sizeof(Value32));
+					Require(scheduler.CurrentTick() == tick_before_label,
+					        "in-flight copy-queue readback caused WriteGpuLabel to drain the command buffer");
+					Require(pending_inflight.has_value() && pending_inflight->value == Value32 &&
+					            pending_inflight->gpu_ordered,
+					        "in-flight copy-queue Wait did not record GPU-ordered pending label");
+					Require(queue_read.publication->copied.load(std::memory_order_acquire),
+					        "WriteGpuLabel returned before the in-flight publication was copied");
+					Require(queue_read.publication->superseded.load(std::memory_order_acquire),
+					        "WriteGpuLabel did not mark the awaited publication superseded");
+					Require(!BufferCacheTestAccess::HasActiveInFlightPublication(
+					            buffers, inflight_block, inflight_block + sizeof(Value32)),
+					        "superseded publication was still returned as active in-flight");
+					uint32_t backing_before = 0;
+					Require(Libs::LibKernel::Memory::TryReadBacking(inflight_block, &backing_before,
+					                                                sizeof(backing_before)) &&
+					            backing_before == FillPattern,
+					        "in-flight readback did not publish pre-label FillPattern before WriteGpuLabel");
+
+					release_gate.release();
+					if (threads.worker.joinable()) threads.worker.join();
+
+					Require(buffers.IsRegionGpuModified(inflight_block, sizeof(Value32)) &&
+					            buffers.HasGpuDirtyBytes(inflight_block, sizeof(Value32)),
+					        "delayed CompleteReadbackQueueRelease cleared the new GPU-ordered label tracking");
+
+					const auto [verify_buf, verify_offset] = buffers.ObtainRange(inflight_block, 8, false, false);
+					Buffer verify_download(graphics, scheduler, MemoryUsage::Download, 0,
+					                       vk::BufferUsageFlagBits::eTransferDst, 8);
+					verify_download.CopyFrom(scheduler.Current(), *verify_buf, verify_offset, 0, 8);
+					SubmitInfo verify_submit;
+					scheduler.Flush(verify_submit);
+					WaitForTick(scheduler, tick_before_label);
+					verify_download.Invalidate(0, 8);
+					uint32_t word0 = 0;
+					uint32_t word1 = 0;
+					std::memcpy(&word0, verify_download.Mapped().data(), sizeof(word0));
+					std::memcpy(&word1, verify_download.Mapped().data() + 4, sizeof(word1));
+					Require(word0 == Value32 && word1 == FillPattern,
+					        "GPU buffer after in-flight readback wait missed Value32 or clobbered FillPattern");
+				} catch (const std::exception& error) {
+					inflight_failure = error.what();
+					failure          = inflight_failure.c_str();
+				}
+				BufferCacheTestAccess::DiscardGpuWrites(buffers, block, Block);
+			}
+		}
 		scheduler.Finish();
 	}
 
