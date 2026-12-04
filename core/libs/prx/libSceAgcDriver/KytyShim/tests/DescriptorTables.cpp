@@ -1373,6 +1373,252 @@ void CheckHeapMultiViewDcc(GraphicContext& graphics, uint64_t address, uint64_t 
 	finish(layout.value);
 }
 
+void CheckHeapDccAliasedAndNarrowScans(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	{
+		RenderContext renderer(graphics);
+		renderer.MapMemory(address, bytes);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		auto&      textures = renderer.GetTextureCache();
+		auto&      buffers  = renderer.GetBufferCache();
+		const auto finish   = [&](vk::PipelineLayout layout) {
+			scheduler.Finish();
+			if (layout) graphics.device.destroyPipelineLayout(layout);
+			renderer.UnmapMemory(address, bytes);
+		};
+		const auto base = (address + 0xffffu) & ~uint64_t {0xffffu};
+		if (base + 0x40000u > address + bytes) {
+			Check(false, "dcc aliased stamp: guest mapping holds aliased DCC test layout");
+			finish(nullptr);
+			return;
+		}
+		const auto                data     = base;
+		const auto                metadata = base + 0x10000u;
+		std::array<uint8_t, 4096> codes {};
+		codes.fill(0xc0);
+		Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+		buffers.InvalidateMemory(metadata, codes.size());
+		std::vector<IR::DescriptorValue> values(1);
+		values[0] = HeapTexture(data);
+		values[0].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		values[0].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		values[0].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+		IR::ImageResource root;
+		root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const auto empty = graphics.device.createDescriptorSetLayout({});
+		if (empty.result != vk::Result::eSuccess) {
+			Check(false, "dcc aliased stamp: empty descriptor set layout");
+			finish(nullptr);
+			return;
+		}
+		const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+		const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+		graphics.device.destroyDescriptorSetLayout(empty.value);
+		if (layout.result != vk::Result::eSuccess) {
+			Check(false, "dcc aliased stamp: pipeline layout");
+			finish(nullptr);
+			return;
+		}
+		auto alias_desc     = HeapTexture(data);
+		alias_desc.dwords[1] = static_cast<uint32_t>((data >> 40u) & 0xffu) |
+		                       (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | (3u << 30u);
+		const auto alias_binding =
+		    executor.ResolveTexture(IR::ImageHeapResource(root, IR::ImageHeapKind(root, alias_desc)), alias_desc);
+		if (!alias_binding.image_id) {
+			Check(false, "dcc aliased stamp: overlapping alias registers");
+			finish(layout.value);
+			return;
+		}
+		const auto dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc aliased stamp: admit aliased DCC texture");
+		Check(ImageHeapTestAccess::DccActiveCount(heap) == 1u &&
+		          ImageHeapTestAccess::DccSettledCount(heap) == 0u &&
+		          ImageHeapTestAccess::DccWatchedCount(heap) == 0u,
+		      "dcc aliased stamp: aliased DCC texture stays in m_dcc_active");
+		Check(dispatch(), "dcc aliased stamp: second dispatch resolves and stamps aliased entry");
+		Check(dispatch(), "dcc aliased stamp: warm-up dispatch confirms steady state");
+		const auto steady_checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto steady_resolves_before = ImageHeapTestAccess::Resolves(heap);
+		for (uint32_t i = 0; i < 6u; ++i) {
+			Check(dispatch(), "dcc aliased stamp: steady dispatch keeps aliased entry");
+		}
+		Check(ImageHeapTestAccess::DccChecks(heap) == steady_checks_before,
+		      "dcc aliased stamp: stamped aliased entry skips active checks across steady dispatches");
+		Check(ImageHeapTestAccess::Resolves(heap) == steady_resolves_before,
+		      "dcc aliased stamp: stamped aliased entry skips resolves across steady dispatches");
+
+		auto& alias_image = textures.GetImage(alias_binding.image_id);
+		alias_image.MarkGpuModified();
+		(void)alias_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+		                              vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+		const auto inv_checks_before   = ImageHeapTestAccess::DccChecks(heap);
+		const auto inv_resolves_before = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc aliased stamp: alias write triggers re-check");
+		Check(ImageHeapTestAccess::DccChecks(heap) == inv_checks_before + 1u,
+		      "dcc aliased stamp: alias write invalidates aliased DCC stamp once");
+		Check(ImageHeapTestAccess::Resolves(heap) == inv_resolves_before + 1u,
+		      "dcc aliased stamp: alias write re-resolves aliased DCC entry once");
+		Check(dispatch(), "dcc aliased stamp: settle post-write dispatch");
+		const auto resteady_checks   = ImageHeapTestAccess::DccChecks(heap);
+		const auto resteady_resolves = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch() && ImageHeapTestAccess::DccChecks(heap) == resteady_checks &&
+		          ImageHeapTestAccess::Resolves(heap) == resteady_resolves,
+		      "dcc aliased stamp: restamps cleanly after alias write");
+
+		for (uint32_t extra = 1u; extra <= 8u; ++extra) {
+			auto extra_desc = HeapTexture(data + uint64_t {extra} * 0x100u);
+			extra_desc.dwords[2] = 7u + (extra << 14u);
+			const auto extra_bind = executor.ResolveTexture(
+			    IR::ImageHeapResource(root, IR::ImageHeapKind(root, extra_desc)), extra_desc);
+			Check(static_cast<bool>(extra_bind.image_id), "dcc aliased stamp: register extra overlapping alias");
+		}
+		Check(dispatch(), "dcc aliased stamp: overflow alias check");
+		const auto overflow_checks_before = ImageHeapTestAccess::DccChecks(heap);
+		Check(dispatch(), "dcc aliased stamp: overflow alias fallback dispatches safely");
+		Check(ImageHeapTestAccess::DccChecks(heap) > overflow_checks_before,
+		      "dcc aliased stamp: exceeding max tracked aliases falls back without stamping");
+		finish(layout.value);
+	}
+
+	{
+		RenderContext renderer(graphics);
+		renderer.MapMemory(address, bytes);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&      heap     = renderer.GetImageHeap();
+		auto&      executor = renderer.GetRenderExecutor();
+		auto&      textures = renderer.GetTextureCache();
+		auto&      buffers  = renderer.GetBufferCache();
+		const auto finish   = [&](vk::PipelineLayout layout) {
+			scheduler.Finish();
+			if (layout) graphics.device.destroyPipelineLayout(layout);
+			renderer.UnmapMemory(address, bytes);
+		};
+		constexpr size_t WatchedCount = 8;
+		constexpr size_t SettledCount = 8;
+		constexpr size_t TotalImages  = WatchedCount + SettledCount;
+		const auto       base         = (address + 0xffffu) & ~uint64_t {0xffffu};
+		if (base + TotalImages * 0x20000u > address + bytes) {
+			Check(false, "dcc narrow scan: guest mapping holds all test images");
+			finish(nullptr);
+			return;
+		}
+		std::vector<IR::DescriptorValue> values(TotalImages);
+		std::array<uint8_t, 4096>        codes {};
+		for (size_t i = 0; i < TotalImages; ++i) {
+			codes.fill(i < WatchedCount ? uint8_t {0xc0u} : uint8_t {0xffu});
+			const auto data     = base + i * 0x20000u;
+			const auto metadata = data + 0x10000u;
+			values[i]           = HeapTexture(data);
+			values[i].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+			values[i].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+			values[i].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+			Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+			buffers.InvalidateMemory(metadata, codes.size());
+		}
+		IR::ImageResource root;
+		root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const auto empty = graphics.device.createDescriptorSetLayout({});
+		if (empty.result != vk::Result::eSuccess) {
+			Check(false, "dcc narrow scan: empty descriptor set layout");
+			finish(nullptr);
+			return;
+		}
+		const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+		const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+		graphics.device.destroyDescriptorSetLayout(empty.value);
+		if (layout.result != vk::Result::eSuccess) {
+			Check(false, "dcc narrow scan: pipeline layout");
+			finish(nullptr);
+			return;
+		}
+		const auto dispatch = [&] {
+			IR::ImageHeapView view;
+			heap.BeginDraw();
+			const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+			heap.Rebind(executor);
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+			return admitted;
+		};
+		Check(dispatch(), "dcc narrow scan: admit watched and settled DCC images");
+		std::vector<ImageId> images(TotalImages);
+		for (size_t i = 0; i < TotalImages; ++i) {
+			images[i] = ImageHeapTestAccess::BoundImage(heap, values[i]);
+			if (!images[i]) {
+				Check(false, "dcc narrow scan: all DCC images bound");
+				finish(layout.value);
+				return;
+			}
+		}
+		for (size_t i = 0; i < WatchedCount; ++i) {
+			auto& image = textures.GetImage(images[i]);
+			image.MarkGpuModified();
+			(void)image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+			                        vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+		}
+		Check(dispatch(), "dcc narrow scan: arm watched metadata watches");
+		heap.RunGarbageCollector();
+		Check(dispatch(), "dcc narrow scan: promote watched and settled DCC entries");
+		Check(ImageHeapTestAccess::DccWatchedCount(heap) == WatchedCount &&
+		          ImageHeapTestAccess::DccSettledCount(heap) == SettledCount &&
+		          ImageHeapTestAccess::DccActiveCount(heap) == 0u,
+		      "dcc narrow scan: expected initial watched/settled split");
+
+		heap.RunGarbageCollector();
+		auto& dirty_watched = textures.GetImage(images[0]);
+		dirty_watched.ContentChanged();
+		const auto w_scans_before  = ImageHeapTestAccess::DccWatchedScans(heap);
+		const auto s_skips_before  = ImageHeapTestAccess::DccSettledSkips(heap);
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc narrow scan: dispatch after dirtying one watched image");
+		Check(ImageHeapTestAccess::DccWatchedScans(heap) == w_scans_before + 1u,
+		      "dcc narrow scan: dirtying one watched image triggers watched scan");
+		Check(ImageHeapTestAccess::DccSettledSkips(heap) == s_skips_before + 1u,
+		      "dcc narrow scan: dirtying watched image keeps settled skip intact");
+		Check(ImageHeapTestAccess::Resolves(heap) == resolves_before + 1u,
+		      "dcc narrow scan: narrow watched scan retries only the 1 modified image");
+		Check(ImageHeapTestAccess::DccWatchedCount(heap) == WatchedCount - 1u &&
+		          ImageHeapTestAccess::DccActiveCount(heap) == 1u,
+		      "dcc narrow scan: untouched watched images stay in m_dcc_watched");
+
+		heap.RunGarbageCollector();
+		Check(dispatch(), "dcc narrow scan: dirty watched image re-promotes");
+		Check(ImageHeapTestAccess::DccWatchedCount(heap) == WatchedCount,
+		      "dcc narrow scan: watched count restores to full");
+
+		const auto s_meta = base + WatchedCount * 0x20000u + 0x10000u;
+		codes.fill(0x80);
+		Libs::LibKernel::Memory::WriteBacking(s_meta, codes.data(), codes.size());
+		buffers.InvalidateMemory(s_meta, codes.size());
+		const auto s_scans_before   = ImageHeapTestAccess::DccSettledScans(heap);
+		const auto w_skips_before   = ImageHeapTestAccess::DccWatchedSkips(heap);
+		const auto s_resolves_after = ImageHeapTestAccess::Resolves(heap);
+		Check(dispatch(), "dcc narrow scan: dispatch after invalidating one settled metadata");
+		Check(ImageHeapTestAccess::DccSettledScans(heap) == s_scans_before + 1u,
+		      "dcc narrow scan: invalidating one settled image triggers settled scan");
+		Check(ImageHeapTestAccess::DccWatchedSkips(heap) == w_skips_before + 1u,
+		      "dcc narrow scan: invalidating settled image keeps watched skip intact");
+		Check(ImageHeapTestAccess::Resolves(heap) == s_resolves_after + 1u,
+		      "dcc narrow scan: narrow settled scan retries only the 1 invalidated image");
+		Check(ImageHeapTestAccess::DccSettledCount(heap) == SettledCount - 1u,
+		      "dcc narrow scan: untouched settled images remain in m_dcc_settled");
+		finish(layout.value);
+	}
+}
+
 void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	const auto base      = (address + 0xfffffu) & ~uint64_t {0xfffffu};
 	const auto gap       = base + 0x200000u;
@@ -1644,6 +1890,7 @@ void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t byte
 	}
 	CheckHeapMultiViewDcc(graphics, address, bytes);
 	CheckHeapDccEpochFilters(graphics, address, bytes);
+	CheckHeapDccAliasedAndNarrowScans(graphics, address, bytes);
 }
 
 void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
