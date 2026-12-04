@@ -661,6 +661,7 @@ void GuestGpu::ExecutionThread() {
 		if (operation->kind != GpuOperationKind::Callback) {
 			PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		}
+		m_executing_sequence = operation->sequence;
 		operation->processor->Execute(*operation);
 		if (operation->guest_write.publication &&
 		    !operation->guest_write.publication->load(std::memory_order_acquire)) {
@@ -1338,11 +1339,47 @@ void CommandProcessor::BufferInit() {
 	}
 }
 
-void CommandProcessor::BufferFlush() {
-	EmitCallback([this] {
+bool GuestGpu::ShouldCoalesceFlush(uint64_t tick) noexcept {
+	constexpr uint32_t MaxCoalescedFlushes = 8;
+	constexpr int64_t  MaxCoalesceNs       = 1'000'000;
+	if (!m_pipelined) {
+		return false;
+	}
+	if (m_coalesce_tick != tick) {
+		m_coalesce_tick     = tick;
+		m_coalesced_flushes = 0;
+		m_coalesce_start_ns = 0;
+	}
+	if (m_latest_flush_sequence.load(std::memory_order_acquire) <= m_executing_sequence) {
+		m_coalesced_flushes = 0;
+		m_coalesce_start_ns = 0;
+		return false;
+	}
+	const auto now = Common::SteadyNs();
+	if (m_coalesced_flushes == 0) {
+		m_coalesce_start_ns = now;
+	}
+	if (m_coalesced_flushes >= MaxCoalescedFlushes || now - m_coalesce_start_ns >= MaxCoalesceNs) {
+		m_coalesced_flushes = 0;
+		m_coalesce_start_ns = 0;
+		return false;
+	}
+	++m_coalesced_flushes;
+	return true;
+}
+
+void CommandProcessor::BufferFlush(bool force) {
+	const auto sequence = EmitCallback([this, force] {
+		if (!force && m_pipeline != nullptr &&
+		    m_pipeline->ShouldCoalesceFlush(GetScheduler().CurrentTick())) {
+			return;
+		}
 		KYTY_FRAME_STAGE(GuestFlush);
 		GetScheduler().Flush();
 	}, {}, GuestMemoryEffects::Tracked);
+	if (m_pipeline != nullptr) {
+		m_pipeline->NoteFlushEmitted(sequence);
+	}
 }
 
 void CommandProcessor::BufferWait() {
@@ -2448,7 +2485,7 @@ bool GuestGpu::Process(Submission& submission) {
 			if (m_batch_open && !submission.yielded &&
 			    ((!waiting_for_sample && (!complete || !HasReadyCommands())) ||
 			     (waiting_on_host && !HasReadyCommands()))) {
-				cp.BufferFlush();
+				cp.BufferFlush(waiting_on_host);
 				m_batch_open = false;
 			}
 #if defined(ANYPS5_KYTY)

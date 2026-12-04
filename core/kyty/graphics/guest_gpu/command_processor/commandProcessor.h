@@ -120,7 +120,7 @@ public:
 	void AttachPipeline(GuestGpu* gpu) { m_pipeline = gpu; }
 
 	void BufferInit();
-	void BufferFlush();
+	void BufferFlush(bool force = true);
 
 	void BufferWait();
 	HW::Context& GetCtx() {

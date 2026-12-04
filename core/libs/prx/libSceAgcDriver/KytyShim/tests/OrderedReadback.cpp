@@ -570,6 +570,7 @@ void RunProductionBench(GraphicContext& graphics) {
 
 void TestDirectNonCpReleaseAndGpuReDirty(RenderContext& renderer);
 void TestUrgentCommandsDuringGpuWait(RenderContext& renderer);
+void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr);
 
 void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	constexpr uint64_t GuestBytes = 0x40000;
@@ -590,6 +591,7 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestReplayAfterReadbackPageSpan(renderer);
 	TestDirectNonCpReleaseAndGpuReDirty(renderer);
 	TestUrgentCommandsDuringGpuWait(renderer);
+	TestCoalescedIdleBufferFlush(renderer, base_addr);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
@@ -736,6 +738,80 @@ void TestUrgentCommandsDuringGpuWait(RenderContext& renderer) {
 	signal_sem();
 	gpu.WaitForIdle();
 	Require(ran_before_signal, "urgent command stalled behind Finish GPU wait");
+}
+
+void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr) {
+	constexpr size_t FlushCount = 16;
+	auto&            gpu        = renderer.GetGpu();
+	auto&            scheduler  = renderer.GetCommandScheduler();
+	gpu.WaitForIdle();
+
+	std::binary_semaphore gate {0};
+	std::binary_semaphore entered {0};
+	std::atomic<bool>     released {false};
+	uint64_t              tick_before = 0;
+	ScopeExit             cleanup {[&] {
+		if (!released.exchange(true, std::memory_order_acq_rel)) {
+			gate.release();
+		}
+		gpu.WaitForIdle();
+	}};
+
+	gpu.SendCommand([&] {
+		tick_before = scheduler.CurrentTick();
+		entered.release();
+		gate.acquire();
+	});
+	Require(entered.try_acquire_for(std::chrono::seconds(5)),
+	        "coalesce flush: executor did not enter gate");
+
+	std::array<std::vector<uint32_t>, FlushCount> cmds;
+	for (size_t i = 0; i < FlushCount; ++i) {
+		const uint64_t data_addr  = base_addr + 0x20000u + i * 64u;
+		const uint64_t label_addr = base_addr + 0x30000u + i * sizeof(uint64_t);
+		std::memset(reinterpret_cast<void*>(label_addr), 0, sizeof(uint64_t));
+		AppendDmaFill(cmds[i], data_addr, 0x55000000u + static_cast<uint32_t>(i), 64u);
+		AppendReleaseMem64(cmds[i], label_addr, 0x4400000000000000ull | (i + 1u));
+		const auto seq_before = gpu.LatestFlushSequence();
+		gpu.Submit(cmds[i]);
+		Require(WaitUntil([&] { return gpu.LatestFlushSequence() > seq_before; }, 5000),
+		        "coalesce flush: command processor did not emit idle BufferFlush");
+	}
+
+	released.store(true, std::memory_order_release);
+	gate.release();
+
+	const bool labels_landed = WaitUntil([&] {
+		for (size_t i = 0; i < FlushCount; ++i) {
+			uint64_t       val      = 0;
+			const uint64_t expected = 0x4400000000000000ull | (i + 1u);
+			std::memcpy(&val, reinterpret_cast<const void*>(base_addr + 0x30000u + i * sizeof(uint64_t)),
+			            sizeof(val));
+			if (val != expected) return false;
+		}
+		return true;
+	}, 5000);
+	Require(labels_landed, "coalesce flush: trailing RELEASE_MEM labels did not publish without deadlock");
+
+	uint64_t tick_after = 0;
+	gpu.SendCommandSync([&] { tick_after = scheduler.CurrentTick(); });
+	const uint64_t flushes_executed = tick_after - tick_before;
+	Require(flushes_executed < FlushCount, "coalesce flush: back-to-back idle flushes did not coalesce");
+	Require(flushes_executed >= 2u, "coalesce flush: MaxCoalescedFlushes bound did not cap burst");
+
+	const uint64_t idle_label = base_addr + 0x38000u;
+	std::memset(reinterpret_cast<void*>(idle_label), 0, sizeof(uint64_t));
+	std::vector<uint32_t> single_cmd;
+	AppendDmaFill(single_cmd, base_addr + 0x28000u, 0x77778888u, 64u);
+	AppendReleaseMem64(single_cmd, idle_label, 0x9988776655443322ull);
+	gpu.Submit(single_cmd);
+	const bool single_landed = WaitUntil([&] {
+		uint64_t val = 0;
+		std::memcpy(&val, reinterpret_cast<const void*>(idle_label), sizeof(val));
+		return val == 0x9988776655443322ull;
+	}, 5000);
+	Require(single_landed, "coalesce flush: uncontested single idle submission stalled without flushing");
+	gpu.WaitForIdle();
 }
 
 }
