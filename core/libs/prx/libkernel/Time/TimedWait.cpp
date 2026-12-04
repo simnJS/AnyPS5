@@ -59,7 +59,9 @@ std::condition_variable& ChangeCondition() {
 
 struct ThreadWaitState {
     std::atomic<int> own{0};
+    std::atomic<int> ownQueued{0};
     std::atomic<int>* bound = &own;
+    std::atomic<int>* queued = &ownQueued;
     int timerDepth = 0;
     int guestClock = -1;
 };
@@ -67,6 +69,7 @@ struct ThreadWaitState {
 struct DeferredDrain {
     void (*run)(void*);
     void* argument;
+    std::atomic<int>* queued;
 };
 
 std::mutex drainBoxesLock;
@@ -86,7 +89,9 @@ using NtTestAlertFunction = LONG(NTAPI*)();
 
 void DrainApcs() {
     static const auto testAlert = reinterpret_cast<NtTestAlertFunction>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtTestAlert")));
-    auto* state = WaitState().bound;
+    auto& local = WaitState();
+    if (local.queued->load(std::memory_order_acquire) == 0) return;
+    auto* state = local.bound;
     state->fetch_add(1, std::memory_order_seq_cst);
     if (testAlert) testAlert();
     else SleepEx(0, TRUE);
@@ -237,13 +242,14 @@ void SetDeliveryDrainPostHook(void (*hook)()) {
     DrainPostHook().store(hook, std::memory_order_release);
 }
 
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument) {
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, std::atomic<int>* targetQueued, void (*run)(void*), void* argument) {
     if (const auto hook = DrainPostHook().load(std::memory_order_acquire)) hook();
     bool queued = false;
     {
         const std::lock_guard lock(drainBoxesLock);
         if (targetFinished == nullptr || !targetFinished->load(std::memory_order_acquire)) {
-            drainBoxes[thread].push_back({run, argument});
+            drainBoxes[thread].push_back({run, argument, targetQueued});
+            targetQueued->fetch_add(1, std::memory_order_release);
             queued = true;
         }
     }
@@ -259,6 +265,7 @@ void ReapDeliveryDrain() {
             deferred = std::move(box->second);
             drainBoxes.erase(box);
         }
+        for (const auto& entry : deferred) entry.queued->fetch_sub(1, std::memory_order_relaxed);
     }
     for (const auto& entry : deferred) entry.run(entry.argument);
 }
@@ -680,9 +687,10 @@ bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
 
 #endif
 
-void BindThreadWaitState(std::atomic<int>* state) {
+void BindThreadWaitState(std::atomic<int>* state, std::atomic<int>* queuedDeliveries) {
     auto& local = WaitState();
     local.bound = state != nullptr ? state : &local.own;
+    local.queued = queuedDeliveries != nullptr ? queuedDeliveries : &local.ownQueued;
 }
 
 void FollowGuestClock() {

@@ -331,6 +331,7 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     auto* queued = reinterpret_cast<QueuedDelivery*>(parameter);
     const auto handler = queued->handler;
     const int signum = queued->signum;
+    queued->thread->queuedDeliveries.fetch_sub(1, std::memory_order_relaxed);
     const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
     if (!claimed) return;
@@ -437,7 +438,9 @@ enum class Attempt : std::uint8_t { Delivered, Exited, Host, Restoring };
 bool QueueWaitingDelivery(HANDLE native, QueuedDelivery* queued) {
     if (queued->waiting.exchange(true, std::memory_order_acq_rel)) return true;
     queued->references.fetch_add(1, std::memory_order_relaxed);
+    queued->thread->queuedDeliveries.fetch_add(1, std::memory_order_release);
     if (QueueUserAPC(WaitingEntry, native, reinterpret_cast<ULONG_PTR>(queued)) != 0) return true;
+    queued->thread->queuedDeliveries.fetch_sub(1, std::memory_order_relaxed);
     queued->references.fetch_sub(1, std::memory_order_relaxed);
     queued->waiting.store(false, std::memory_order_release);
     return false;
@@ -799,7 +802,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         DWORD64 unknown = 0;
         if (arm != nullptr && running == CodeKind::Host && !restoring) ArmReturnBreak(native, delivery.context, queued, *arm, unknown);
         ResumeThread(native);
-        if (postAfterResume) TimedWait::QueueForDeliveryDrain(GetThreadId(native), &thread->_finished, &DeferredWaitingEntry, queued);
+        if (postAfterResume) TimedWait::QueueForDeliveryDrain(GetThreadId(native), &thread->_finished, &thread->queuedDeliveries, &DeferredWaitingEntry, queued);
         if (running == CodeKind::Unknown) {
             static_cast<void>(ClassifyImage(image));
             continue;

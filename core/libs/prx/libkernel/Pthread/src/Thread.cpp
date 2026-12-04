@@ -1063,7 +1063,7 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     void* arg = args->arg;
     PthreadPrivate* self = args->self;
     BindHostCpuClock(self);
-    TimedWait::BindThreadWaitState(&self->waitCount);
+    TimedWait::BindThreadWaitState(&self->waitCount, &self->queuedDeliveries);
     TimedWait::FollowGuestClock();
     CurrentGuestState().current = self;
     asm volatile("fldcw %0" : : "m"(GUEST_THREAD_FPU_CONTROL));
@@ -1564,7 +1564,7 @@ Pthread APS5_VABI scePthreadSelf() {
         adopted->threadId = std::this_thread::get_id();
         adopted->_detached = true;
         adopted->references.store(1, std::memory_order_relaxed);
-        TimedWait::BindThreadWaitState(&adopted->waitCount);
+        TimedWait::BindThreadWaitState(&adopted->waitCount, &adopted->queuedDeliveries);
         SetStackFromHost(adopted.get());
         CurrentGuestState().current = adopted.release();
     }

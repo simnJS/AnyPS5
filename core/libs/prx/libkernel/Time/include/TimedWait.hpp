@@ -25,7 +25,7 @@ struct GuestClockSource {
 
 bool Coarse();
 std::uint64_t TimerLateNanos();
-void BindThreadWaitState(std::atomic<int>* state);
+void BindThreadWaitState(std::atomic<int>* state, std::atomic<int>* queuedDeliveries);
 void SetGuestClockSource(const GuestClockSource* source);
 void FollowGuestClock();
 bool GuestClockPaused();
@@ -115,7 +115,7 @@ public:
 #endif
 
 #ifdef _WIN32
-void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, void (*run)(void*), void* argument);
+void QueueForDeliveryDrain(unsigned long thread, const std::atomic<bool>* targetFinished, std::atomic<int>* targetQueued, void (*run)(void*), void* argument);
 void ReapDeliveryDrain();
 std::size_t DeliveryDrainPending();
 void SetDeliveryDrainPostHook(void (*hook)());
