@@ -928,6 +928,7 @@ private:
 	void DestroyModule(const ShaderModule& module) const;
 #if defined(ANYPS5_KYTY)
 	void LockPrograms(std::source_location where = std::source_location::current()) KYTY_ACQUIRE(m_program_lock);
+	[[nodiscard]] static bool SetExecuteUnlockedForTest(bool enabled) noexcept;
 #else
 	void LockPrograms() KYTY_ACQUIRE(m_program_lock);
 #endif

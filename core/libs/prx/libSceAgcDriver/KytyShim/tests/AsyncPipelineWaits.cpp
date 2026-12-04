@@ -15,12 +15,14 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "prx/libc/include/Shutdown.hpp"
 #if defined(__linux__)
 #include "prx/libkernel/include/Api.hpp"
@@ -42,6 +44,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -227,6 +230,38 @@ struct PipelineCacheTestAccess {
 	}
 	static void RecordManifestModule(PipelineCache& cache, const std::filesystem::path& path, ManifestModule module) {
 		cache.RecordManifestModuleForTest(path, std::move(module));
+	}
+	static const ShaderModule* SeedGenericGraphicsProgram(
+	    PipelineCache& cache, const ShaderParams& params, const ShaderPixelInputInfo& input,
+	    std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> plan,
+	    const ShaderRecompiler::IR::ResourceSpecialization&       specialization) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		ShaderProgramKey key {};
+		SetShaderLookupKey(key, params, input, false, {.generic_graphics = true});
+		PipelineCache::Program program;
+		program.resource_plan = std::move(plan);
+		ShaderModule module;
+		module.id                            = 0x77770001ull;
+		module.info.stage                    = ShaderType::Pixel;
+		module.info.shader_hash              = params.hash;
+		module.info.bindings.generic_graphics = true;
+		module.specialization                = specialization;
+		program.modules.push_back(std::move(module));
+		auto [it, inserted] = cache.m_program_cache.emplace(key, std::move(program));
+		return &it->second.modules.front();
+	}
+	static const ShaderModule* GetGenericGraphicsProgramUnlocked(
+	    PipelineCache& cache, const ShaderParams& params, ShaderPixelInputInfo& input,
+	    uint32_t& push_data_cursor) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
+		cache.LockPrograms();
+		const auto* result = cache.GetProgram(params, input, push_data_cursor, true);
+		cache.UnlockPrograms();
+		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
+		return result;
+	}
+	static void TryAcquireAndReleaseProgramLock(PipelineCache& cache) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		cache.LockPrograms();
+		cache.UnlockPrograms();
 	}
 };
 
@@ -1945,6 +1980,84 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 	      "recorded shader library defects did not match the number of full driver creates");
 }
 
+struct GatedImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
+	std::binary_semaphore entered {0};
+	std::binary_semaphore gate {0};
+
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
+		return false;
+	}
+	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& view) override {
+		view = {};
+		entered.release();
+		gate.acquire();
+		return true;
+	}
+};
+
+void GenericGraphicsUnlocksProgramLock(GraphicContext& graphics) {
+	GatedImageHeap heap;
+	PipelineCache  cache(graphics, &heap, {}, false, 1, 1);
+
+	auto plan                        = std::make_shared<ShaderRecompiler::IR::ResourcePlan>();
+	plan->stage                      = ShaderType::Pixel;
+	plan->shader_hash                = 0x77770001ull;
+	plan->resource_tracking_complete = true;
+	plan->srt_plan_complete          = true;
+	plan->descriptor_sources.resize(1);
+	plan->descriptor_sources[0].dword_count = 8;
+	plan->descriptor_sources[0].indirect_descriptor.emplace();
+	plan->info.images.resize(1);
+	plan->info.images[0].source        = 0;
+	plan->info.images[0].indirect_root = 0;
+	plan->control_flow.resize(3);
+	plan->control_flow[0].condition  = ShaderRecompiler::IR::Value(false);
+	plan->control_flow[0].successors = {1u, 2u};
+	plan->control_flow[1].sources    = {0u};
+	plan->control_flow[1].images     = {0u};
+	ShaderRecompiler::IR::CompileSrtWalker(*plan, {});
+
+	ShaderRecompiler::IR::ResourceSpecialization generic_shape;
+	generic_shape.images.resize(2);
+	generic_shape.images[0] = {.indirect_root = 0, .indirect_mapping_offset = 0, .heap = true};
+	generic_shape.images[1] = {.indirect_root = 0, .indirect_mapping_offset = 0, .heap = true};
+
+	ShaderParams params;
+	params.hash = 0x77770001ull;
+	ShaderPixelInputInfo input {};
+
+	const auto* seeded = Access::SeedGenericGraphicsProgram(cache, params, input, plan, generic_shape);
+	uint32_t    cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Pixel);
+
+	std::promise<const ShaderModule*> result_promise;
+	auto                              result_future = result_promise.get_future();
+	std::jthread worker([&] {
+		result_promise.set_value(Access::GetGenericGraphicsProgramUnlocked(cache, params, input, cursor));
+	});
+
+	if (!heap.entered.try_acquire_for(5s)) {
+		heap.gate.release();
+		Check(false, "generic graphics worker did not enter MaterializeGenericGraphics");
+		return;
+	}
+
+	std::promise<void> lock_promise;
+	auto               lock_future = lock_promise.get_future();
+	std::jthread       contender([&] {
+		Access::TryAcquireAndReleaseProgramLock(cache);
+		lock_promise.set_value();
+	});
+	const bool acquired_while_materializing = lock_future.wait_for(2s) == std::future_status::ready;
+	heap.gate.release();
+	if (!acquired_while_materializing) {
+		contender.join();
+		Check(false, "m_program_lock remained held during MaterializeGenericGraphics");
+		return;
+	}
+	Check(result_future.wait_for(5s) == std::future_status::ready && result_future.get() == seeded,
+	      "unlocked generic graphics lookup did not return the seeded generic module");
+}
+
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
@@ -2007,6 +2120,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
 	TestShaderStoreIndexTailCatchup(graphics);
 	DriverCacheHitOnGraphicsCreateIsRestored(graphics);
+	GenericGraphicsUnlocksProgramLock(graphics);
 	return g_failures != 0 ? 1 : 0;
 }
 

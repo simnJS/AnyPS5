@@ -1944,14 +1944,31 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	SetShaderLookupKey(m_lookup_key, params, input_info, m_guest_traversal, switches);
 	const bool runtime_buffers  = switches.runtime_buffers;
 	const bool runtime_samplers = switches.runtime_samplers;
+	[[maybe_unused]] const auto materialize_generic = [&](Program& program, const ShaderModule& module)
+	                                                      KYTY_REQUIRES(m_program_lock) -> bool {
+#if defined(ANYPS5_KYTY)
+		if (t_execute_unlocked) {
+			const auto plan      = program.resource_plan;
+			const auto saved_key = m_lookup_key;
+			UnlockPrograms();
+			const bool ok = ShaderRecompiler::IR::MaterializeGenericGraphics(
+			    *plan, runtime, program.resources, program.specialization, module.specialization);
+			LockPrograms();
+			m_lookup_key = saved_key;
+			return ok;
+		}
+#endif
+		return ShaderRecompiler::IR::MaterializeGenericGraphics(
+		    *program.resource_plan, runtime, program.resources, program.specialization, module.specialization);
+	};
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (prefer_generic && !runtime_buffers && !runtime_samplers) {
 			const auto found = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
 			if (found != m_program_cache.end()) {
-				auto& program = found->second;
-				const auto* module = program.GenericModule(push_data_cursor);
-				if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(*program.resource_plan, runtime,
-				        program.resources, program.specialization, module->specialization)) {
+				auto&       program    = found->second;
+				const auto* module     = program.GenericModule(push_data_cursor);
+				const bool  generic_ok = module != nullptr && materialize_generic(program, *module);
+				if (generic_ok) {
 					input_info.stage = {.module = module, .resources = &program.resources};
 					module->info.bindings.AdvancePushData(push_data_cursor);
 					return module;
@@ -2033,12 +2050,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (!prefer_generic || runtime_buffers || !runtime_samplers) return nullptr;
 			const auto found = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
 			if (found == m_program_cache.end()) return nullptr;
-			auto&       program = found->second;
-			const auto* module  = program.GenericModule(push_data_cursor);
-			if (module == nullptr || !ShaderRecompiler::IR::MaterializeGenericGraphics(*program.resource_plan, runtime,
-			                                                                           program.resources, program.specialization,
-			                                                                           module->specialization))
+			auto&       program    = found->second;
+			const auto* module     = program.GenericModule(push_data_cursor);
+			const bool  generic_ok = module != nullptr && materialize_generic(program, *module);
+			if (!generic_ok) {
+				if (module != nullptr && t_execute_unlocked) {
+					entry = m_program_cache.find(m_lookup_key);
+				}
 				return nullptr;
+			}
 			input_info.stage = {.module = module, .resources = &program.resources};
 			module->info.bindings.AdvancePushData(push_data_cursor);
 			return module;
@@ -5292,6 +5312,10 @@ void PipelineCache::BeginExecuteThread(CommandScheduler& scheduler) {
 	}
 	ShaderRecompiler::IR::UsePlanScratchSlot(2);
 	t_execute_unlocked = true;
+}
+
+bool PipelineCache::SetExecuteUnlockedForTest(bool enabled) noexcept {
+	return std::exchange(t_execute_unlocked, enabled);
 }
 #endif
 
