@@ -166,6 +166,11 @@ inline ManifestPipelineChange SettleManifestStage(uint8_t& missing, ManifestStag
 	return missing != 0 && missing != ManifestPipelineSkipped;
 }
 
+[[nodiscard]] inline bool ManifestBuildsGuestTraversal(bool native, bool compute, bool built, bool ray_query,
+                                                       uint32_t check_period) {
+	return native && compute && (!built || (ray_query && check_period != 0));
+}
+
 enum class ManifestWant { Unknown, Held, Promoted };
 
 template <class Key, class Hash = std::hash<Key>>

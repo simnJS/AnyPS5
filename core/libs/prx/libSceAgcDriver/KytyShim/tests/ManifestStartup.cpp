@@ -960,10 +960,23 @@ void GenericProjectionsCoverMixedPairs() {
 	Check(GenericStageProjections({0u, none, none, 5u}, exact, generic).empty(), "a stage outside the module list is not projected");
 }
 
+void GuestTraversalWarmup() {
+	Check(!ManifestBuildsGuestTraversal(true, true, true, true, 0u),
+	      "a native ray query module warms no guest BVH walk while the ray tracing check is off");
+	Check(ManifestBuildsGuestTraversal(true, true, true, true, 1u),
+	      "a native ray query module warms the guest BVH walk the ray tracing check compares against");
+	Check(ManifestBuildsGuestTraversal(true, true, false, false, 0u),
+	      "a compute module whose native build failed still warms the guest BVH walk");
+	Check(!ManifestBuildsGuestTraversal(true, true, true, false, 1u), "a module without ray queries warms no guest BVH walk");
+	Check(!ManifestBuildsGuestTraversal(false, true, true, true, 1u), "an emulated build warms no second guest BVH walk");
+	Check(!ManifestBuildsGuestTraversal(true, false, true, true, 1u), "a graphics module warms no guest BVH walk");
+}
+
 }
 
 int main() {
 	ManifestDiscovery();
+	GuestTraversalWarmup();
 	ModuleScheduling();
 	VideoWait();
 	AdmissionSettings();

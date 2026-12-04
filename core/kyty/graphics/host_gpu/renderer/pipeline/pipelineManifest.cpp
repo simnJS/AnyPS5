@@ -4586,8 +4586,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			QueueGenericSamplerForm(record, code);
 #endif
 		build_compute(module);
-		if (native && record.stage == ShaderType::Compute &&
-		    (module == nullptr || module->info.info.ray_query)) {
+		if (ManifestBuildsGuestTraversal(native, record.stage == ShaderType::Compute, module != nullptr,
+		                                 module != nullptr && module->info.info.ray_query, Config::RayTracingCheckPeriod())) {
 			BuildManifestModule(index, code, back_code, stop, true);
 		}
 	};
