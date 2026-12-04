@@ -45,6 +45,8 @@ public:
 		request->released.wait(false, std::memory_order_acquire);
 	}
 
+	[[nodiscard]] Ticket Current() const { return m_current.load(std::memory_order_acquire); }
+
 	void Finish(const Ticket& request) {
 		auto expected = request;
 		m_current.compare_exchange_strong(expected, nullptr);

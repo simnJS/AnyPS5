@@ -573,6 +573,7 @@ BufferCache::DeviceRelease BufferCache::ReleaseDeviceMemory() {
 
 BufferCache::~BufferCache() {
 	m_scheduler.SetSubmitHook(nullptr, nullptr);
+	WaitReadbackQueueCopies();
 	MemoryTelemetry::Destroy(m_graphics.device, m_wait_pipeline);
 	m_graphics.device.destroyPipelineLayout(m_wait_layout);
 	m_graphics.device.destroyDescriptorSetLayout(m_wait_set_layout);
@@ -1365,7 +1366,17 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 			needed        = std::max(needed, latest);
 		}
 	}
-	slot->busy.store(true, std::memory_order_release);
+	CheckMirrorCopies(read.copies);
+	std::vector<vk::BufferCopy> regions = read.copies;
+	for (const auto& follower: read.followers) {
+		CheckMirrorCopies(follower.copies);
+		regions.insert(regions.end(), follower.copies.begin(), follower.copies.end());
+	}
+	read.storage_copies.clear();
+	m_guest_mirror->ForEachStorageCopy(regions, GuestMirror::CopyDirection::Download,
+	                                   [&](vk::Buffer source, std::span<const vk::BufferCopy> batch) {
+		                                   read.storage_copies.push_back({source, {batch.begin(), batch.end()}});
+	                                   });
 	auto& queue  = slot->queue;
 	auto& device = m_graphics.device;
 	if (!queue.pool) {
@@ -1391,48 +1402,8 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 		    vk::BufferUsageFlagBits::eTransferDst,
 		    std::max<uint64_t>(Common::AlignUp(read.total_size, 1024 * 1024), 1024 * 1024));
 	}
-	const auto command = queue.command;
-	(void)device.resetFences(1, &queue.fence);
-	(void)command.reset({});
-	vk::CommandBufferBeginInfo begin_info {};
-	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
-	(void)command.begin(&begin_info);
-	CheckMirrorCopies(read.copies);
-	std::vector<vk::BufferCopy> regions = read.copies;
-	for (const auto& follower: read.followers) {
-		CheckMirrorCopies(follower.copies);
-		regions.insert(regions.end(), follower.copies.begin(), follower.copies.end());
-	}
-	CopyMirror(*m_guest_mirror, command, queue.staging->Handle(), regions, MirrorCopy::Download);
-	vk::BufferMemoryBarrier after {};
-	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
-	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	after.buffer              = queue.staging->Handle();
-	after.offset              = 0;
-	after.size                = read.total_size;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
-	                        {}, 0, nullptr, 1, &after, 0, nullptr);
-	(void)command.end();
-	const auto                      semaphore  = m_scheduler.GetMasterSemaphore().Handle();
-	const vk::PipelineStageFlags    wait_stage = vk::PipelineStageFlagBits::eTransfer;
-	vk::TimelineSemaphoreSubmitInfo timeline {};
-	timeline.waitSemaphoreValueCount = 1;
-	timeline.pWaitSemaphoreValues    = &needed;
-	vk::SubmitInfo submit {};
-	submit.pNext              = &timeline;
-	submit.waitSemaphoreCount = 1;
-	submit.pWaitSemaphores    = &semaphore;
-	submit.pWaitDstStageMask  = &wait_stage;
-	submit.commandBufferCount = 1;
-	submit.pCommandBuffers    = &command;
-	if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, queue.fence, needed); result != vk::Result::eSuccess) {
-		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
-		EXIT("BufferCache: readback queue submission failed\n");
-	}
-	read.slot           = slot;
-	read.needed         = needed;
+	read.slot   = slot;
+	read.needed = needed;
 	std::vector<uint64_t> follower_pages;
 	if (!read.followers.empty()) {
 		follower_pages.reserve(read.followers.size());
@@ -1441,6 +1412,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 		}
 	}
 	read.publication = slot->publication.Begin(pages_begin, pages_end, std::move(follower_pages));
+	slot->busy.store(true, std::memory_order_release);
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		for (auto& readback: m_inflight_readbacks) {
@@ -1468,8 +1440,15 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 
 void BufferCache::WaitReadbackQueueCopies() {
 	for (auto& slot: m_readback_slots) {
-		if (slot.busy.load(std::memory_order_acquire)) {
-			(void)m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, UINT64_MAX);
+		if (const auto publication = slot.publication.Current()) {
+			publication->copied.wait(false, std::memory_order_acquire);
+		}
+		while (slot.busy.load(std::memory_order_acquire)) {
+			if (const auto publication = slot.publication.Current()) {
+				publication->copied.wait(false, std::memory_order_acquire);
+			} else {
+				std::this_thread::yield();
+			}
 		}
 	}
 }
@@ -1487,6 +1466,50 @@ void BufferCache::ReadbackQueue::Finish(GraphicContext& graphics) {
 
 void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size) {
 	KYTY_FRAME_STAGE(Readback);
+	auto&      device  = m_graphics.device;
+	auto&      queue   = read.slot->queue;
+	const auto command = queue.command;
+	(void)device.resetFences(1, &queue.fence);
+	(void)command.reset({});
+	vk::CommandBufferBeginInfo begin_info {};
+	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	(void)command.begin(&begin_info);
+	const auto staging_handle = queue.staging->Handle();
+	for (const auto& batch: read.storage_copies) {
+		command.copyBuffer(batch.source, staging_handle, static_cast<uint32_t>(batch.copies.size()),
+		                   batch.copies.data());
+	}
+	vk::BufferMemoryBarrier after {};
+	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+	after.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	after.buffer              = staging_handle;
+	after.offset              = 0;
+	after.size                = read.total_size;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+	                        {}, 0, nullptr, 1, &after, 0, nullptr);
+	(void)command.end();
+	const auto                      semaphore  = m_scheduler.GetMasterSemaphore().Handle();
+	const vk::PipelineStageFlags    wait_stage = vk::PipelineStageFlagBits::eTransfer;
+	vk::TimelineSemaphoreSubmitInfo timeline {};
+	timeline.waitSemaphoreValueCount = 1;
+	timeline.pWaitSemaphoreValues    = &read.needed;
+	vk::SubmitInfo submit {};
+	submit.pNext              = &timeline;
+	submit.waitSemaphoreCount = 1;
+	submit.pWaitSemaphores    = &semaphore;
+	submit.pWaitDstStageMask  = &wait_stage;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers    = &command;
+	{
+		std::lock_guard submit_lock(m_readback_queue_mutex);
+		if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, queue.fence, read.needed);
+		    result != vk::Result::eSuccess) {
+			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", read.needed);
+			EXIT("BufferCache: readback queue submission failed\n");
+		}
+	}
 	int64_t start = 0;
 	if (trace) {
 		start = SteadyNs();
@@ -1496,8 +1519,7 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 		trace->timeline = ready - start;
 		start = ready;
 	}
-	auto& queue = read.slot->queue;
-	if (const auto result = m_graphics.device.waitForFences(1, &queue.fence, VK_TRUE, UINT64_MAX); result != vk::Result::eSuccess) {
+	if (const auto result = device.waitForFences(1, &queue.fence, VK_TRUE, UINT64_MAX); result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitForFences", "readback", read.needed);
 		EXIT("BufferCache: readback queue wait failed\n");
 	}
@@ -3377,9 +3399,13 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
-	if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, m_readback.fence, needed); result != vk::Result::eSuccess) {
-		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
-		EXIT("BufferCache: readback queue submission failed\n");
+	{
+		std::lock_guard submit_lock(m_readback_queue_mutex);
+		if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, m_readback.fence, needed);
+		    result != vk::Result::eSuccess) {
+			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
+			EXIT("BufferCache: readback queue submission failed\n");
+		}
 	}
 #if defined(ANYPS5_KYTY)
 	constexpr auto     SpinLimit = std::chrono::seconds(10);

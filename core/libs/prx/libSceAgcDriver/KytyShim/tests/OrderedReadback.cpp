@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,14 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace Libs::Graphics {
+
+struct BufferCacheTestAccess {
+	static void WaitReadbackQueueCopies(BufferCache& cache) { cache.WaitReadbackQueueCopies(); }
+};
+
+}
 
 using namespace Libs::Graphics;
 
@@ -570,6 +579,7 @@ void RunProductionBench(GraphicContext& graphics) {
 
 void TestDirectNonCpReleaseAndGpuReDirty(RenderContext& renderer);
 void TestUrgentCommandsDuringGpuWait(RenderContext& renderer);
+void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContext& graphics);
 
 void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	constexpr uint64_t GuestBytes = 0x40000;
@@ -590,6 +600,7 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestReplayAfterReadbackPageSpan(renderer);
 	TestDirectNonCpReleaseAndGpuReDirty(renderer);
 	TestUrgentCommandsDuringGpuWait(renderer);
+	TestConcurrentOffThreadReadbackQueue(renderer, graphics);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
@@ -736,6 +747,78 @@ void TestUrgentCommandsDuringGpuWait(RenderContext& renderer) {
 	signal_sem();
 	gpu.WaitForIdle();
 	Require(ran_before_signal, "urgent command stalled behind Finish GPU wait");
+}
+
+void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContext& graphics) {
+	if (!graphics.readback_queue) {
+		return;
+	}
+	constexpr size_t   ReaderThreads = 4;
+	constexpr size_t   PageCount     = ReaderThreads + 2;
+	constexpr uint64_t GuestBytes    = 0x40000;
+	void*              guest         = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, GuestBytes, 0x03, 0) == 0 && guest != nullptr,
+	        "concurrent readback queue: map flexible guest memory");
+	std::memset(guest, 0, GuestBytes);
+	const auto base_addr = reinterpret_cast<uint64_t>(guest);
+	auto&      gpu       = renderer.GetGpu();
+	auto&      buffers   = renderer.GetBufferCache();
+	ScopeExit  cleanup {[&] {
+		gpu.WaitForIdle();
+		renderer.UnmapMemory(base_addr, GuestBytes);
+		gpu.WaitForIdle();
+		(void)sceKernelMunmap(base_addr, GuestBytes);
+	}};
+
+	std::array<uint64_t, PageCount> pages {};
+	for (size_t i = 0; i < PageCount; ++i) {
+		pages[i] = base_addr + (uint64_t {i} + 1u) * 0x4000u;
+	}
+	for (uint32_t round = 0; round < 8u; ++round) {
+		std::vector<uint32_t> cmd;
+		for (size_t i = 0; i < PageCount; ++i) {
+			const uint32_t pattern = 0x20000000u + (round << 8u) + static_cast<uint32_t>(i);
+			AppendDmaFill(cmd, pages[i], pattern, 64u);
+		}
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+
+		std::barrier           start_barrier(static_cast<std::ptrdiff_t>(ReaderThreads) + 1);
+		std::atomic<bool>      ok {true};
+		std::vector<std::thread> readers;
+		readers.reserve(ReaderThreads);
+		for (size_t tid = 0; tid < ReaderThreads; ++tid) {
+			readers.emplace_back([&, tid] {
+				start_barrier.arrive_and_wait();
+				buffers.ReadMemory(pages[tid], 64u, false, false);
+				uint32_t value = 0;
+				std::memcpy(&value, reinterpret_cast<const void*>(pages[tid]), sizeof(value));
+				const uint32_t expected = 0x20000000u + (round << 8u) + static_cast<uint32_t>(tid);
+				if (value != expected) {
+					ok.store(false, std::memory_order_release);
+				}
+			});
+		}
+		start_barrier.arrive_and_wait();
+		gpu.SendCommandSync([&] {
+			buffers.ReadMemory(pages[ReaderThreads], 64u, false, false);
+			BufferCacheTestAccess::WaitReadbackQueueCopies(buffers);
+		});
+		for (auto& reader: readers) {
+			reader.join();
+		}
+		buffers.ReadMemory(pages[ReaderThreads + 1], 64u, false, false);
+		uint32_t gpu_read = 0;
+		uint32_t last_read = 0;
+		std::memcpy(&gpu_read, reinterpret_cast<const void*>(pages[ReaderThreads]), sizeof(gpu_read));
+		std::memcpy(&last_read, reinterpret_cast<const void*>(pages[ReaderThreads + 1]), sizeof(last_read));
+		Require(ok.load(std::memory_order_acquire),
+		        "concurrent readback queue: parallel off-thread readers read exact GPU-written values");
+		Require(gpu_read == 0x20000000u + (round << 8u) + static_cast<uint32_t>(ReaderThreads),
+		        "concurrent readback queue: GPU-thread DownloadOnReadbackQueue read exact value");
+		Require(last_read == 0x20000000u + (round << 8u) + static_cast<uint32_t>(ReaderThreads + 1),
+		        "concurrent readback queue: trailing page read exact value after WaitReadbackQueueCopies");
+	}
 }
 
 }

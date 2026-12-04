@@ -600,6 +600,7 @@ private:
 		void                    Finish(GraphicContext& graphics);
 	};
 	ReadbackQueue m_readback;
+	std::mutex    m_readback_queue_mutex;
 	struct ReadbackQueueSlot {
 		ReadbackQueue     queue;
 		ReadbackPublication publication;
@@ -618,7 +619,12 @@ private:
 			uint64_t                    page = 0;
 			std::vector<vk::BufferCopy> copies;
 		};
-		std::vector<Follower> followers;
+		struct StorageCopyBatch {
+			vk::Buffer                  source = nullptr;
+			std::vector<vk::BufferCopy> copies;
+		};
+		std::vector<Follower>         followers;
+		std::vector<StorageCopyBatch> storage_copies;
 	};
 	void CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                                  bool is_write, ReadbackQueueSlot* slot,
