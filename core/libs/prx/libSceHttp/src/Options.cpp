@@ -4,6 +4,7 @@
 #include "prx/libSceHttp/src/GuestAccess.hpp"
 #include "prx/libSceHttp/src/HttpErrors.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -47,17 +48,20 @@ bool IsHttpContext(int contextId) {
     return g_contextAcceptEncodingGzip.contains(contextId);
 }
 
-void AddHttpTemplate(int templateId, int contextId) {
+void AddHttpTemplate(int templateId, int contextId, std::string userAgent) {
     std::lock_guard lock(g_optionsMutex);
     HttpOptions options;
     if (const auto context = g_contextAcceptEncodingGzip.find(contextId); context != g_contextAcceptEncodingGzip.end()) options.acceptEncodingGzip = context->second;
-    g_objectOptions[templateId] = options;
+    options.headers.emplace_back("User-Agent", std::move(userAgent));
+    g_objectOptions[templateId] = std::move(options);
 }
 
-void AddHttpChild(int id, int parentId) {
+void AddHttpChild(int id, int parentId, HttpObjectKind kind) {
     std::lock_guard lock(g_optionsMutex);
     const auto parent = g_objectOptions.find(parentId);
-    g_objectOptions[id] = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
+    HttpOptions options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
+    options.kind = kind;
+    g_objectOptions[id] = std::move(options);
 }
 
 void RemoveHttpObject(int id) {
@@ -70,6 +74,34 @@ std::optional<HttpOptions> FindHttpOptions(int id) {
     const auto found = g_objectOptions.find(id);
     if (found == g_objectOptions.end()) return std::nullopt;
     return found->second;
+}
+
+std::optional<HttpObjectKind> FindHttpObjectKind(int id) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return std::nullopt;
+    return found->second.kind;
+}
+
+bool AddHttpHeader(int id, std::string name, std::string value) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return false;
+    found->second.headers.emplace_back(std::move(name), std::move(value));
+    return true;
+}
+
+int RemoveHttpHeader(int id, const std::string& name) {
+    const auto same = [&name](const std::pair<std::string, std::string>& header) {
+        return std::equal(header.first.begin(), header.first.end(), name.begin(), name.end(), [](unsigned char left, unsigned char right) {
+            const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+            return lower(left) == lower(right);
+        });
+    };
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return ERROR_INVALID_ID;
+    return std::erase_if(found->second.headers, same) != 0 ? 0 : ERROR_HTTP_NOT_FOUND;
 }
 
 bool SetHttpOption(int id, bool HttpOptions::*option, bool enable) {
