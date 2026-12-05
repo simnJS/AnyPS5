@@ -15,9 +15,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -34,6 +36,7 @@ constexpr uint32_t    SmallSteps = 64;
 constexpr uint32_t    Constants  = 61;
 constexpr size_t      HeaderSize = 84;
 constexpr size_t      KeySize    = 36;
+constexpr size_t      EntrySize  = 48;
 
 int g_failures = 0;
 
@@ -218,8 +221,10 @@ struct Dispatcher {
 
 struct Files {
 	size_t binaries  = 0;
+	size_t records   = 0;
 	size_t temporary = 0;
 	fs::path last;
+	std::vector<fs::path> indexes;
 };
 
 Files ListFiles(const fs::path& directory) {
@@ -230,6 +235,9 @@ Files ListFiles(const fs::path& directory) {
 		if (extension == ".bin") {
 			files.binaries++;
 			files.last = entry->path();
+			files.indexes.push_back(entry->path());
+		} else if (extension == ".rec") {
+			files.records++;
 		} else if (extension == ".tmp") {
 			files.temporary++;
 		}
@@ -246,6 +254,30 @@ void WriteFile(const fs::path& path, const std::vector<char>& bytes) {
 	std::ofstream file(path, std::ios::binary | std::ios::trunc);
 	file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 	Require(static_cast<bool>(file), "could not rewrite the binary file");
+}
+
+std::vector<fs::path> RecordPaths(const fs::path& index) {
+	const auto bytes = ReadFile(index);
+	Require(bytes.size() >= HeaderSize && std::string(bytes.data(), 8) == std::string("KYTYCB2", 8),
+	        "the binary file is not an index of shared records");
+	uint32_t count = 0;
+	std::memcpy(&count, bytes.data() + HeaderSize - sizeof(count), sizeof(count));
+	Require(bytes.size() == HeaderSize + count * EntrySize, "the index holds more than its record table");
+	std::vector<fs::path> paths;
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t checksum = 0;
+		std::memcpy(&checksum, bytes.data() + HeaderSize + i * EntrySize + 40, sizeof(checksum));
+		char name[32];
+		std::snprintf(name, sizeof(name), "-%016llx.rec", static_cast<unsigned long long>(checksum));
+		paths.push_back(index.parent_path() / (index.filename().string().substr(0, 16) + name));
+	}
+	return paths;
+}
+
+uintmax_t RecordBytes(const fs::path& index) {
+	uintmax_t total = 0;
+	for (const auto& record: RecordPaths(index)) total += fs::file_size(record);
+	return total;
 }
 
 double Milliseconds(std::chrono::steady_clock::duration elapsed) {
@@ -350,7 +382,7 @@ void RebuildApplicationCache(GraphicContext& graphics, Dispatcher& dispatcher, c
 void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
                  const std::vector<char>& bytes, const std::string& what, uint32_t seed) {
 	WriteFile(path, bytes);
-	if (what != "corrupted") Check(!ComputePipelineOnDisk(graphics, module), "a " + what + " file was found on disk");
+	if (!what.starts_with("corrupted")) Check(!ComputePipelineOnDisk(graphics, module), "a " + what + " file was found on disk");
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, module), "a " + what + " file was restored");
 	Check(!pipeline.pipeline, "a refused " + what + " file left a pipeline behind");
@@ -362,6 +394,89 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 	Destroy(graphics, pipeline);
 	Check(Restore(graphics, pipeline, module), "the file written again after a " + what + " file is not restored");
 	Destroy(graphics, pipeline);
+}
+
+void RefusedRecord(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
+                   const std::string& what, uint32_t seed) {
+	PipelineCache::Pipeline pipeline;
+	Check(!Restore(graphics, pipeline, module), "a pipeline with a " + what + " record was restored");
+	Check(!pipeline.pipeline, "a refused " + what + " record left a pipeline behind");
+	Destroy(graphics, pipeline);
+	Check(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	      "the pipeline was not compiled again after a " + what + " record");
+	Check(dispatcher.Run(pipeline, seed) == Expected(seed, BigSteps),
+	      "the pipeline compiled after a " + what + " record computes a wrong value");
+	Destroy(graphics, pipeline);
+	Check(ComputePipelineOnDisk(graphics, module), "the records written again after a " + what + " record are not on disk");
+	for (const auto& record: RecordPaths(path)) Check(fs::is_regular_file(record), "a record named by the index is missing");
+	Check(Restore(graphics, pipeline, module), "the pipeline is not restored after a " + what + " record");
+	Destroy(graphics, pipeline);
+}
+
+void TestSharedRecords(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path) {
+	PipelineCache::Pipeline pipeline;
+	auto records = RecordPaths(path);
+	Require(!records.empty(), "the index of the large pipeline names no record");
+	for (const auto& record: records) Check(fs::is_regular_file(record), "a record named by the index is missing");
+
+	const auto blob = ReadFile(records.back());
+	auto       flipped = blob;
+	flipped[flipped.size() / 2] = static_cast<char>(flipped[flipped.size() / 2] ^ 0x5a);
+	WriteFile(records.back(), flipped);
+	RefusedRecord(graphics, dispatcher, module, path, "corrupted", 59u);
+
+	records = RecordPaths(path);
+	fs::remove(records.front());
+	Check(!ComputePipelineOnDisk(graphics, module), "a pipeline was found on disk without one of its records");
+	RefusedRecord(graphics, dispatcher, module, path, "missing", 61u);
+
+	records = RecordPaths(path);
+	auto inline_file = ReadFile(path);
+	inline_file[6] = '1';
+	for (const auto& record: records) {
+		const auto bytes = ReadFile(record);
+		inline_file.insert(inline_file.end(), bytes.begin(), bytes.end());
+	}
+	for (const auto& record: records) fs::remove(record);
+	WriteFile(path, inline_file);
+	fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::hours(1));
+	const auto inline_time = fs::last_write_time(path);
+	Check(ComputePipelineOnDisk(graphics, module), "a binary file with inline records was not found on disk");
+	Check(Restore(graphics, pipeline, module), "a binary file with inline records was not restored");
+	if (pipeline.pipeline) {
+		Check(dispatcher.Run(pipeline, 67u) == Expected(67u, BigSteps),
+		      "the pipeline restored from inline records computes a wrong value");
+	}
+	Destroy(graphics, pipeline);
+	Check(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	      "a full creation with a valid inline binary failed");
+	Destroy(graphics, pipeline);
+	Check(fs::last_write_time(path) == inline_time, "a full creation compiled although a valid inline binary exists");
+	for (const auto& record: records) Check(!fs::exists(record), "restoring inline records wrote a shared record");
+	auto inline_flipped = inline_file;
+	inline_flipped.back() = static_cast<char>(inline_flipped.back() ^ 0x5a);
+	RefusedFile(graphics, dispatcher, module, path, inline_flipped, "corrupted-inline", 71u);
+	auto inline_truncated = inline_file;
+	inline_truncated.pop_back();
+	RefusedFile(graphics, dispatcher, module, path, inline_truncated, "truncated-inline", 73u);
+	Check(!RecordPaths(path).empty(), "the binary written again after an inline file does not share its records");
+}
+
+void CheckSharedRecords(const fs::path& directory) {
+	const auto            files = ListFiles(directory);
+	std::set<fs::path>    named;
+	size_t                references = 0;
+	for (const auto& index: files.indexes) {
+		for (const auto& record: RecordPaths(index)) {
+			Check(fs::is_regular_file(record), "an index names a missing record");
+			named.insert(record);
+			references++;
+		}
+	}
+	Check(files.records >= named.size(), "fewer record files than distinct records");
+	Check(named.size() <= references, "more distinct records than references");
+	std::printf("%s: %zu indexes name %zu records, %zu distinct, %zu record files\n", Name, files.binaries, references,
+	            named.size(), files.records);
 }
 
 int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& big, const fs::path& directory) {
@@ -504,9 +619,12 @@ int Run(GraphicContext& graphics) {
 			Require(files.binaries == 1 && files.temporary == 0,
 			        "the capture wrote " + std::to_string(files.binaries) + " binary files and left " +
 			            std::to_string(files.temporary) + " temporary files");
-			const auto path      = files.last;
-			const auto file_size = fs::file_size(path);
-			const auto captured  = fs::last_write_time(path);
+			const auto path         = files.last;
+			const auto file_size    = fs::file_size(path);
+			const auto record_bytes = RecordBytes(path);
+			const auto captured     = fs::last_write_time(path);
+			Check(files.records != 0 && files.records <= RecordPaths(path).size(),
+			      "the capture wrote " + std::to_string(files.records) + " record files");
 			Check(ComputePipelineOnDisk(graphics, big), "the binary of the large pipeline was not found on disk");
 			Check(!ComputePipelineOnDisk(graphics, small), "a binary was found on disk for a pipeline never created");
 			Check(ListFiles(directory).binaries == 1 && fs::last_write_time(path) == captured,
@@ -565,6 +683,7 @@ int Run(GraphicContext& graphics) {
 			auto bad_magic = valid;
 			bad_magic[0] = 'X';
 			RefusedFile(graphics, dispatcher, big, path, bad_magic, "foreign-magic", 31u);
+			TestSharedRecords(graphics, dispatcher, big, path);
 
 			Check(Create(graphics, pipeline, small, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 			      "the small pipeline was not created");
@@ -691,10 +810,12 @@ int Run(GraphicContext& graphics) {
 			Destroy(graphics, pipeline);
 #endif
 
+			CheckSharedRecords(directory);
 			if (g_failures == 0) {
-				std::printf("%s: ok (%s, %u words, file %ju bytes, compile %.1f ms, restore %.1f ms)\n", Name,
-				            graphics.physical_device_properties.deviceName.data(), big.spirv_words,
-				            static_cast<uintmax_t>(file_size), compile_ms, restore_ms);
+				std::printf("%s: ok (%s, %u words, index %ju bytes, records %ju bytes, compile %.1f ms, restore %.1f ms)\n",
+				            Name, graphics.physical_device_properties.deviceName.data(), big.spirv_words,
+				            static_cast<uintmax_t>(file_size), static_cast<uintmax_t>(record_bytes), compile_ms,
+				            restore_ms);
 			}
 			result = g_failures == 0 ? 0 : 1;
 		}

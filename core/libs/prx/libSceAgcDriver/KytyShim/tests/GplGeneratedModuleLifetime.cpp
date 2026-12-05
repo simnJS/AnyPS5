@@ -554,7 +554,10 @@ int DrawGplGeneratedModuleLifetime() {
 		}
 		graphics.compute_pipeline_binaries = false;
 		graphics.compute_pipeline_binary_directory.clear();
-		const auto files = static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+		const auto files = static_cast<size_t>(std::count_if(fs::directory_iterator(directory), fs::directory_iterator {},
+		                                                     [](const fs::directory_entry& entry) {
+			                                                     return entry.path().extension() == ".bin";
+		                                                     }));
 		Require(files >= 2 && files <= 4, "graphics pipeline library files are missing or duplicated");
 		fs::remove_all(directory);
 		std::printf("%s: captured and restored four library parts using %zu files\n", Name, files);

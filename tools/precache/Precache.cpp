@@ -352,7 +352,7 @@ BinaryFiles ListBinaryFiles(const std::filesystem::path& directory) {
 	std::error_code error;
 	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
 		std::error_code stat;
-		if (!it->is_regular_file(stat)) continue;
+		if (it->path().extension() != ".bin" || !it->is_regular_file(stat)) continue;
 		const auto size = it->file_size(stat);
 		if (stat) continue;
 		const auto time = it->last_write_time(stat);
@@ -374,27 +374,54 @@ bool PrunePipelineBinaries(const std::filesystem::path& directory, uint64_t devi
                            std::filesystem::file_time_type started) {
 	const auto prefix = fmt::format("{:016x}-", device_key);
 	std::vector<std::filesystem::path> obsolete;
+	std::vector<std::pair<std::filesystem::path, bool>> kept;
+	std::vector<std::filesystem::path> records;
 	std::error_code error;
 	for (const auto key: g_binary_keys) {
 		if (!std::filesystem::is_regular_file(directory / fmt::format("{}{:016x}.bin", prefix, key), error)) return false;
 	}
 	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
 		const auto name = it->path().filename().string();
-		if (!name.starts_with(prefix) || !name.ends_with(".bin") || name.size() != prefix.size() + 20) continue;
+		const bool record = name.ends_with(".rec");
+		if (!name.starts_with(prefix) || (!record && !name.ends_with(".bin")) || name.size() != prefix.size() + 20) continue;
 		uint64_t key = 0;
-		if (!ManifestText::ParseNumber(std::string_view(name).substr(prefix.size(), 16), key, 16) ||
-		    g_binary_keys.contains(key)) continue;
-		if (it->is_regular_file(error) && it->last_write_time(error) < started && !error) obsolete.push_back(it->path());
+		if (!ManifestText::ParseNumber(std::string_view(name).substr(prefix.size(), 16), key, 16)) continue;
+		if (!it->is_regular_file(error) || error) {
+			if (error) return false;
+			continue;
+		}
+		const bool old = it->last_write_time(error) < started;
 		if (error) return false;
+		if (record) {
+			if (old) records.push_back(it->path());
+		} else if (g_binary_keys.contains(key) || !old) {
+			kept.emplace_back(it->path(), g_binary_keys.contains(key));
+		} else {
+			obsolete.push_back(it->path());
+		}
 	}
 	if (error) return false;
+	std::set<std::string> referenced;
+	for (const auto& [path, live]: kept) {
+		const auto names = ComputeBinaryRecordNames(path);
+		if (!names && live) return false;
+		if (names) referenced.insert(names->begin(), names->end());
+	}
 	size_t removed = 0;
 	for (const auto& path: obsolete) {
 		removed += std::filesystem::remove(path, error);
 		if (error) return false;
 	}
-	std::fprintf(stderr, "kyty_precache: retained %zu pipeline keys and removed %zu stale binary files\n",
-	             g_binary_keys.size(), removed);
+	size_t unused = 0;
+	for (const auto& path: records) {
+		if (referenced.contains(path.filename().string())) continue;
+		unused += std::filesystem::remove(path, error);
+		if (error) return false;
+	}
+	std::fprintf(stderr,
+	             "kyty_precache: retained %zu pipeline keys and %zu shared records, removed %zu stale binary files and "
+	             "%zu unused records\n",
+	             g_binary_keys.size(), referenced.size(), removed, unused);
 	return true;
 }
 

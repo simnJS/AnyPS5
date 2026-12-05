@@ -17,6 +17,12 @@ import tempfile
 MAGIC = 0x3145444F4359544B
 HEADER = "# kyty pipeline manifest v1"
 COMPUTE_BINARY = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}\.bin")
+COMPUTE_RECORD = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}\.rec")
+COMPUTE_INLINE_MAGIC = b"KYTYCB1\0"
+COMPUTE_INDEX_MAGIC = b"KYTYCB2\0"
+COMPUTE_HEADER = 84
+COMPUTE_ENTRY = 48
+COMPUTE_MAX_ENTRIES = 16
 STEM_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 STAMP_VALUE = re.compile(r"0x[0-9a-f]{16}")
 BINARY_INDEX = "compute-binary-keys.v1"
@@ -297,7 +303,7 @@ def link_compute_binaries(store, cache):
     if os.path.isdir(link):
         for name in os.listdir(link):
             source = os.path.join(link, name)
-            if COMPUTE_BINARY.fullmatch(name) and os.path.isfile(source):
+            if (COMPUTE_BINARY.fullmatch(name) or COMPUTE_RECORD.fullmatch(name)) and os.path.isfile(source):
                 target = os.path.join(store.compute_binaries, name)
                 if os.path.exists(target):
                     os.remove(source)
@@ -312,12 +318,25 @@ def link_compute_binaries(store, cache):
     return moved
 
 
-def binary_names(folder):
+def binary_names(folder, pattern=COMPUTE_BINARY):
     if not os.path.isdir(folder):
         return set()
     with os.scandir(folder) as entries:
         return {entry.name for entry in entries
-                if COMPUTE_BINARY.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)}
+                if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)}
+
+
+def shared_record_names(path):
+    device = os.path.basename(path).split("-", 1)[0]
+    with open(path, "rb") as index:
+        header = index.read(COMPUTE_HEADER)
+        if len(header) != COMPUTE_HEADER or header[:len(COMPUTE_INDEX_MAGIC)] != COMPUTE_INDEX_MAGIC:
+            return set()
+        count = struct.unpack_from("<I", header, COMPUTE_HEADER - 4)[0]
+        table = index.read(COMPUTE_ENTRY * count + 1) if count <= COMPUTE_MAX_ENTRIES else b""
+    if count > COMPUTE_MAX_ENTRIES or len(table) != COMPUTE_ENTRY * count:
+        return set()
+    return {f"{device}-{struct.unpack_from('<Q', table, COMPUTE_ENTRY * i + 40)[0]:016x}.rec" for i in range(count)}
 
 
 def driver_cache_files(root):
@@ -629,7 +648,7 @@ def cmd_seed(args):
     source = Store(args.source)
     if os.path.realpath(store.root) == os.path.realpath(source.root):
         raise SystemExit("seed: the source is this store")
-    names = binary_names(source.compute_binaries)
+    names = binary_names(source.compute_binaries) | binary_names(source.compute_binaries, COMPUTE_RECORD)
     source_cache = driver_cache_files(os.path.join(source.root, "nvcache"))
     if not names and not source_cache:
         raise SystemExit(f"seed: {source.root} has no compute-binaries and no nvcache")
@@ -660,7 +679,7 @@ def cmd_seed(args):
             cache_state = "driver cache already the same" if source_cache else "no driver cache in the source"
         os.makedirs(store.compute_binaries, exist_ok=True)
         counts = {"linked": 0, "copied": 0, "present": 0, "gone": 0}
-        for name in sorted(names):
+        for name in sorted(names, key=lambda name: (name.endswith(".bin"), name)):
             counts[link_binary(os.path.join(source.compute_binaries, name), os.path.join(store.compute_binaries, name))] += 1
     print(f"[seed] {store.root} from {source.root}: {counts['linked']} binaries linked, {counts['copied']} copied, "
           f"{counts['present']} already here, {counts['gone']} removed from the source meanwhile; {cache_state}")
@@ -905,27 +924,108 @@ def cmd_gc(args):
                     live.update(names)
         except (OSError, ValueError) as exc:
             raise SystemExit(f"[gc] no binary removed: {exc}") from exc
-        candidates = []
+        candidates, records, shared = [], [], set()
         retained, other = 0, 0
         entries = os.scandir(store.compute_binaries) if os.path.isdir(store.compute_binaries) else []
         with contextlib.ExitStack() as scan:
             if entries:
                 scan.enter_context(entries)
             for entry in entries:
-                if not COMPUTE_BINARY.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+                record = COMPUTE_RECORD.fullmatch(entry.name)
+                if not (record or COMPUTE_BINARY.fullmatch(entry.name)) or not entry.is_file(follow_symlinks=False):
                     continue
                 if entry.name.split("-", 1)[0] not in devices:
                     other += 1
+                elif record:
+                    records.append((entry.name, entry.path, entry.stat(follow_symlinks=False).st_size))
                 elif entry.name in live:
                     retained += 1
+                    try:
+                        shared.update(shared_record_names(entry.path))
+                    except OSError as exc:
+                        raise SystemExit(f"[gc] no binary removed: {exc}") from exc
                 else:
                     candidates.append((entry.path, entry.stat(follow_symlinks=False).st_size))
-        print(f"[gc] {stamps}: {retained} referenced, {other} for other devices, "
-              f"{len(candidates)} to remove, {sum(size for _, size in candidates)} bytes", flush=True)
+        unused = [(path, size) for name, path, size in records if name not in shared]
+        candidates += unused
+        print(f"[gc] {stamps}: {retained} referenced, {len(records) - len(unused)} shared records kept, "
+              f"{other} for other devices, {len(candidates)} to remove, {sum(size for _, size in candidates)} bytes", flush=True)
         if not args.dry_run:
             for path, _ in candidates:
                 os.unlink(path)
             print(f"[gc] {len(candidates)} removed, {sum(size for _, size in candidates)} bytes")
+
+
+def write_replacing(path, data):
+    tmp = path + f".{os.getpid()}.share.tmp"
+    try:
+        with open(tmp, "wb") as out:
+            out.write(data)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+
+
+def holds(path, data):
+    try:
+        with open(path, "rb") as existing:
+            return existing.read(len(data) + 1) == data
+    except FileNotFoundError:
+        return False
+
+
+def share_binary(path, digest):
+    with open(path, "rb") as source:
+        data = source.read()
+    if len(data) < COMPUTE_HEADER or data[:len(COMPUTE_INLINE_MAGIC)] != COMPUTE_INLINE_MAGIC:
+        return None
+    count = struct.unpack_from("<I", data, COMPUTE_HEADER - 4)[0]
+    table = COMPUTE_HEADER + COMPUTE_ENTRY * count
+    if count > COMPUTE_MAX_ENTRIES or len(data) < table:
+        return None
+    blobs, offset = [], table
+    for i in range(count):
+        size, checksum = struct.unpack_from("<IQ", data, COMPUTE_HEADER + COMPUTE_ENTRY * i + 36)
+        blob = data[offset:offset + size]
+        if size == 0 or len(blob) != size or digest(blob, size) != checksum:
+            return None
+        blobs.append((checksum, blob))
+        offset += size
+    if offset != len(data):
+        return None
+    folder, device = os.path.dirname(path), os.path.basename(path).split("-", 1)[0]
+    for checksum, blob in blobs:
+        record = os.path.join(folder, f"{device}-{checksum:016x}.rec")
+        if not holds(record, blob):
+            write_replacing(record, blob)
+    write_replacing(path, COMPUTE_INDEX_MAGIC + data[len(COMPUTE_INDEX_MAGIC):table])
+    return len(data) - table
+
+
+def cmd_share_binaries(args):
+    store = Store(args.root)
+    os.makedirs(store.shared, exist_ok=True)
+    with contextlib.ExitStack() as locks:
+        gc_lock = locks.enter_context(open(store.gc_lock_path, "a"))
+        try:
+            fcntl.flock(gc_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SystemExit("[share] another precook or gc holds the binary lock") from error
+        locks.enter_context(store.locked())
+        digest = xxh3()
+        shared, skipped, moved = 0, 0, 0
+        for name in sorted(binary_names(store.compute_binaries)):
+            result = share_binary(os.path.join(store.compute_binaries, name), digest)
+            if result is None:
+                skipped += 1
+            else:
+                shared += 1
+                moved += result
+        records = binary_names(store.compute_binaries, COMPUTE_RECORD)
+        size = sum(os.path.getsize(os.path.join(store.compute_binaries, name)) for name in records)
+    print(f"[share] {shared} binaries now share their records, {skipped} left as they were; "
+          f"{moved} bytes moved out into {len(records)} records of {size} bytes")
 
 
 def cmd_status(args):
@@ -937,9 +1037,11 @@ def cmd_status(args):
     print(f"shared: {len(records)} shaders, {len(modules)} modules, {len(pipelines)} pipelines, "
           f"{len(layouts)} tessellation layouts, refused {len(store.refused())}")
     if os.path.isdir(store.compute_binaries):
-        names = [name for name in os.listdir(store.compute_binaries) if COMPUTE_BINARY.fullmatch(name)]
+        names = [name for name in os.listdir(store.compute_binaries)
+                 if COMPUTE_BINARY.fullmatch(name) or COMPUTE_RECORD.fullmatch(name)]
         size = sum(os.path.getsize(os.path.join(store.compute_binaries, name)) for name in names)
-        print(f"compute-binaries: {len(names)} compute binaries, {size / 1e6:.1f} MB")
+        records = sum(1 for name in names if name.endswith(".rec"))
+        print(f"compute-binaries: {len(names) - records} compute binaries, {records} shared records, {size / 1e6:.1f} MB")
     if os.path.isdir(store.by_stamp):
         for stamp in sorted(os.listdir(store.by_stamp)):
             for directory, _, files in sorted(os.walk(os.path.join(store.by_stamp, stamp))):
@@ -1017,6 +1119,7 @@ def main(argv=None):
     p.add_argument("--index")
     p.add_argument("--also-index", nargs=2, action="append", default=[], metavar=("STAMP", "INDEX"))
     p.add_argument("--dry-run", action="store_true")
+    add("share-binaries", cmd_share_binaries)
     add("status", cmd_status)
     p = add("driver-cache-env", cmd_driver_cache_env)
     p.add_argument("--app-name", default="precook")

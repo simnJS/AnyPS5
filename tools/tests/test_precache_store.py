@@ -51,6 +51,15 @@ def module(identity, code):
     return f"M {identity:012x} cs code={code:016x}"
 
 
+def compute_key(value):
+    return struct.pack("<I", 32) + bytes([value]) * 32
+
+
+def compute_index(entries, magic=b"KYTYCB2\0"):
+    header = magic + compute_key(1) + compute_key(2) + struct.pack("<I", len(entries))
+    return header + b"".join(compute_key(3) + struct.pack("<IQ", size, checksum) for size, checksum in entries)
+
+
 def pipeline(*identities):
     return "P " + " ".join(f"{name}={identity:012x}" for name, identity in zip("vhdp", identities))
 
@@ -393,6 +402,17 @@ class StampStoreTest(unittest.TestCase):
         self.assertNotIn("0 compute binaries imported", out)
         self.assertEqual((self.root / "compute-binaries" / name).read_bytes(), b"binary")
 
+    def test_import_stamp_moves_shared_records_too(self):
+        binaries = self.cache / (STEM + ".compute-v1")
+        binaries.mkdir()
+        record = "0123456789abcdef-000000000000000a.rec"
+        (binaries / record).write_bytes(b"record")
+        self.write_bin(self.cache, 64)
+        code, out, _ = run("--root", self.root, "import-stamp", self.cache, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("1 compute binaries imported", out)
+        self.assertEqual((self.root / "compute-binaries" / record).read_bytes(), b"record")
+
     def test_prepare_also_copies_a_store_written_for_another_device(self):
         by_stamp = self.root / "by-stamp" / STAMP
         by_stamp.mkdir(parents=True)
@@ -463,6 +483,21 @@ class BinaryIndexTest(unittest.TestCase):
         self.assertIn("1 removed", out)
         remaining = {path.name for path in (self.root / "compute-binaries").iterdir()}
         self.assertEqual(remaining, {self.kept, self.foreign})
+
+    def test_gc_removes_the_records_only_unreferenced_binaries_used(self):
+        folder = self.root / "compute-binaries"
+        shared, own, orphan = (f"{self.DEVICE}-{value:016x}.rec" for value in (0xA, 0xB, 0xC))
+        foreign = "00000000000000d2-000000000000000d.rec"
+        (folder / self.kept).write_bytes(compute_index([(4, 0xA)]))
+        (folder / self.stale).write_bytes(compute_index([(4, 0xA), (4, 0xB)]))
+        for name in (shared, own, orphan, foreign):
+            (folder / name).write_bytes(b"blob")
+        self.assertEqual(self.index()[0], 0)
+        code, out, _ = run("--root", self.root, "gc", "--stamp", STAMP)
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 shared records kept", out)
+        self.assertIn("3 removed", out)
+        self.assertEqual({path.name for path in folder.iterdir()}, {self.kept, self.foreign, shared, foreign})
 
     def test_gc_without_an_index_removes_nothing(self):
         code, _, _ = run("--root", self.root, "gc", "--stamp", STAMP)
@@ -588,6 +623,15 @@ class SeedTest(unittest.TestCase):
         self.assertEqual(cache.read_bytes(), b"driver cache")
         self.assertNotEqual(os.stat(cache).st_ino, os.stat(self.source / "nvcache" / self.CACHE).st_ino)
 
+    def test_seed_links_the_shared_records_too(self):
+        record = "00000000000000d1-000000000000000a.rec"
+        (self.source / "compute-binaries" / record).write_bytes(b"record")
+        code, out, _ = self.seed()
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 binaries linked", out)
+        self.assertEqual(os.stat(self.source / "compute-binaries" / record).st_ino,
+                         os.stat(self.root / "compute-binaries" / record).st_ino)
+
     def test_a_second_seed_changes_nothing(self):
         self.seed()
         code, out, _ = self.seed()
@@ -627,6 +671,51 @@ class SeedTest(unittest.TestCase):
         empty.mkdir()
         code, _, _ = run("--root", self.root, "seed", "--from", empty)
         self.assertIn("no compute-binaries and no nvcache", code)
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+@unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
+class ShareBinariesTest(unittest.TestCase):
+    DEVICE = "00000000000000d1"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "store"
+        self.binaries = self.root / "compute-binaries"
+        self.binaries.mkdir(parents=True)
+        self.digest = cache_store.xxh3()
+
+    def inline(self, name, blobs, checksums=None):
+        sums = checksums or [self.digest(blob, len(blob)) for blob in blobs]
+        entries = [(len(blob), value) for blob, value in zip(blobs, sums)]
+        (self.binaries / name).write_bytes(compute_index(entries, b"KYTYCB1\0") + b"".join(blobs))
+        return entries
+
+    def test_share_moves_each_record_out_once(self):
+        dictionary, first, second = b"dictionary" * 64, b"first pipeline", b"second pipeline"
+        names = [f"{self.DEVICE}-{key:016x}.bin" for key in (1, 2)]
+        entries = [self.inline(names[0], [first, dictionary]), self.inline(names[1], [second, dictionary])]
+        code, out, _ = run("--root", self.root, "share-binaries")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 binaries now share their records, 0 left as they were", out)
+        for name, table in zip(names, entries):
+            self.assertEqual((self.binaries / name).read_bytes(), compute_index(table))
+        records = {path.name: path.read_bytes() for path in self.binaries.glob("*.rec")}
+        self.assertEqual(records, {f"{self.DEVICE}-{self.digest(blob, len(blob)):016x}.rec": blob
+                                   for blob in (dictionary, first, second)})
+
+    def test_share_leaves_a_damaged_or_shared_binary_alone(self):
+        damaged = f"{self.DEVICE}-{1:016x}.bin"
+        self.inline(damaged, [b"payload"], [1234])
+        before = (self.binaries / damaged).read_bytes()
+        shared = f"{self.DEVICE}-{2:016x}.bin"
+        (self.binaries / shared).write_bytes(compute_index([(4, 0xA)]))
+        code, out, _ = run("--root", self.root, "share-binaries")
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 binaries now share their records, 2 left as they were", out)
+        self.assertEqual((self.binaries / damaged).read_bytes(), before)
+        self.assertEqual(list(self.binaries.glob("*.rec")), [])
 
 
 @unittest.skipIf(os.name == "nt", "the store tool needs flock")
