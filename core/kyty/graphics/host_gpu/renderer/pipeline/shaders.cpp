@@ -341,6 +341,12 @@ static_assert(std::is_trivially_copyable_v<ComputeBinaryRecord>);
 constexpr size_t MaxComputeBinaryFile =
     sizeof(ComputeBinaryHeader) + MaxComputeBinaryCount * sizeof(ComputeBinaryRecord) + MaxComputeBinaryBytes;
 
+bool IsDriverDictionary(const ComputeBinaryKey& key) {
+	constexpr std::string_view Marker = "_NVDICT_";
+	return std::string_view(reinterpret_cast<const char*>(key.bytes.data()), key.size).find(Marker) !=
+	       std::string_view::npos;
+}
+
 struct ComputeBinaryHandles {
 	vk::Device                         device;
 	std::vector<vk::PipelineBinaryKHR> handles;
@@ -360,7 +366,8 @@ struct ComputeBinaryHandles {
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
-                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty) {
+                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty,
+                                                bool omit_driver_dictionary) {
 	lookup = {};
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) {
@@ -412,6 +419,10 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	std::vector<ComputeBinaryRecord> records(header.count);
 	std::memcpy(records.data(), bytes.data() + offset, header.count * sizeof(ComputeBinaryRecord));
 	offset += header.count * sizeof(ComputeBinaryRecord);
+	const auto is_dictionary = [](const ComputeBinaryRecord& record) { return IsDriverDictionary(record.key); };
+	const auto dictionaries  = omit_driver_dictionary ? std::ranges::count_if(records, is_dictionary) : 0;
+	const bool omit          = dictionaries != 0 && std::cmp_not_equal(dictionaries, header.count);
+	uint32_t   count         = 0;
 	std::vector<vk::PipelineBinaryKeyKHR>  keys(header.count);
 	std::vector<vk::PipelineBinaryDataKHR> data(header.count);
 	uint64_t                               total = 0;
@@ -426,22 +437,25 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 			lookup.reason = "checksum";
 			return std::nullopt;
 		}
-		keys[i].keySize = record.key.size;
-		std::memcpy(keys[i].key.data(), record.key.bytes.data(), record.key.size);
-		data[i].dataSize = record.size;
-		data[i].pData    = bytes.data() + offset;
+		if (!omit || !is_dictionary(record)) {
+			keys[count].keySize = record.key.size;
+			std::memcpy(keys[count].key.data(), record.key.bytes.data(), record.key.size);
+			data[count].dataSize = record.size;
+			data[count].pData    = bytes.data() + offset;
+			count++;
+		}
 		offset += record.size;
 	}
 	if (offset != bytes.size()) {
 		lookup.reason = "size";
 		return std::nullopt;
 	}
-	const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = header.count,
+	const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = count,
 	                                                      .pPipelineBinaryKeys = keys.data(),
 	                                                      .pPipelineBinaryData = data.data()};
 	const vk::PipelineBinaryCreateInfoKHR  create {.pKeysAndDataInfo = &keys_and_data};
-	ComputeBinaryHandles                   handles(device, header.count);
-	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = header.count,
+	ComputeBinaryHandles                   handles(device, count);
+	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = count,
 	                                                .pPipelineBinaries   = handles.handles.data()};
 	const auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
 	if (result == vk::Result::eErrorDeviceLost) {
@@ -452,7 +466,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 		return std::nullopt;
 	}
 	vk::PipelineBinaryInfoKHR binaries {.pNext             = info.pNext,
-	                                    .binaryCount       = header.count,
+	                                    .binaryCount       = count,
 	                                    .pPipelineBinaries = handles.handles.data()};
 	info.pNext = &binaries;
 	return instantiate();
@@ -625,7 +639,9 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const bool            retry_published = waited_published ||
 	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
-		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty);
+		const auto restored =
+		    RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty,
+		                          graphics.driver_id == vk::DriverId::eNvidiaProprietary);
 		if (PipelineCompileAuditEnabled()) {
 			std::string key;
 			for (uint32_t i = 0; i < header.pipeline.size; i++) {
