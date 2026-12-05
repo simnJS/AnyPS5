@@ -179,37 +179,27 @@ void TestAdjacentPendingDmaDoesNotDelayNonFaultRead(RenderContext& renderer, uin
 	AppendWriteData32(ib_words, result_addr, 0xC3C31111u);
 	StageIndirectBufferWithDma(renderer, ib_src, ib_page, ib_words, true);
 
-	std::binary_semaphore entered {0};
-	std::atomic<bool>     gate_open {false};
-	std::atomic<bool>     gate_exited {false};
+	std::vector<uint32_t> cmd;
+	ReadbackExecutorGate gate(gpu);
 
 	ScopeExit cleanup {[&] {
 		WriteGuestU64(probe_lbl, 1ull);
-		gate_open.store(true, std::memory_order_release);
+		gate.Release();
 		gpu.WaitForIdle();
 	}};
 
-	gpu.SendCommand([&] {
-		entered.release();
-		while (!gate_open.load(std::memory_order_acquire)) {
-			RunUrgentCommandsWhileWaiting();
-			std::this_thread::yield();
-		}
-		gate_exited.store(true, std::memory_order_release);
-	});
-	Require(entered.try_acquire_for(std::chrono::seconds(5)), "executor did not enter gate");
+	Require(gate.Arm() && gate.WaitForEntry(std::chrono::seconds(5)), "executor did not enter gate");
 
-	std::vector<uint32_t> cmd;
 	AppendDmaFill(cmd, adj_page, 0xAD7ACE01u, 64u);
 	AppendIndirectBuffer(cmd, ib_page, static_cast<uint32_t>(ib_words.size()));
 	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
 	gpu.Submit(cmd);
 
 	const bool cp_reached_probe_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 1500);
-	const bool gate_still_held              = !gate_exited.load(std::memory_order_acquire);
+	const bool gate_still_held              = !gate.HasExited();
 
 	WriteGuestU64(probe_lbl, 1ull);
-	gate_open.store(true, std::memory_order_release);
+	gate.Release();
 	gpu.WaitForIdle();
 
 	buffers.ReadMemory(adj_page, 64u, false, false);
@@ -240,32 +230,24 @@ void TestOverlappingPendingDmaStillSynchronizes(RenderContext& renderer, uint64_
 
 	StageIndirectBufferWithDma(renderer, ib_src_old, ib_page, ib_old, true);
 
-	std::binary_semaphore entered {0};
-	std::atomic<bool>     gate_open {false};
+	std::vector<uint32_t> cmd;
+	ReadbackExecutorGate gate(gpu);
 
 	ScopeExit cleanup {[&] {
 		WriteGuestU64(probe_lbl, 1ull);
-		gate_open.store(true, std::memory_order_release);
+		gate.Release();
 		gpu.WaitForIdle();
 	}};
 
-	gpu.SendCommand([&] {
-		entered.release();
-		while (!gate_open.load(std::memory_order_acquire)) {
-			RunUrgentCommandsWhileWaiting();
-			std::this_thread::yield();
-		}
-	});
-	Require(entered.try_acquire_for(std::chrono::seconds(5)), "overlap executor did not enter gate");
+	Require(gate.Arm() && gate.WaitForEntry(std::chrono::seconds(5)), "overlap executor did not enter gate");
 
-	std::vector<uint32_t> cmd;
 	AppendDmaCopy(cmd, ib_page, ib_src_new, bytes);
 	AppendIndirectBuffer(cmd, ib_page, static_cast<uint32_t>(ib_new.size()));
 	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
 	gpu.Submit(cmd);
 
 	const bool bypassed_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 150);
-	gate_open.store(true, std::memory_order_release);
+	gate.Release();
 	const bool reached_after_release = WaitForBlockedAddress(gpu, probe_lbl, 5000);
 	WriteGuestU64(probe_lbl, 1ull);
 	gpu.WaitForIdle();
@@ -293,32 +275,24 @@ void TestCommandProcessorFaultDoesNotReadAhead(RenderContext& renderer, uint64_t
 	AppendWriteData32(ib_words, result_addr, 0xFA017E77u);
 	StageIndirectBufferWithDma(renderer, ib_src, fault_page, ib_words, false);
 
-	std::binary_semaphore entered {0};
-	std::atomic<bool>     gate_open {false};
+	std::vector<uint32_t> cmd;
+	ReadbackExecutorGate gate(gpu);
 
 	ScopeExit cleanup {[&] {
 		WriteGuestU64(probe_lbl, 1ull);
-		gate_open.store(true, std::memory_order_release);
+		gate.Release();
 		gpu.WaitForIdle();
 	}};
 
-	gpu.SendCommand([&] {
-		entered.release();
-		while (!gate_open.load(std::memory_order_acquire)) {
-			RunUrgentCommandsWhileWaiting();
-			std::this_thread::yield();
-		}
-	});
-	Require(entered.try_acquire_for(std::chrono::seconds(5)), "fault executor did not enter gate");
+	Require(gate.Arm() && gate.WaitForEntry(std::chrono::seconds(5)), "fault executor did not enter gate");
 
-	std::vector<uint32_t> cmd;
 	AppendDmaFill(cmd, adj_page, 0xFA017AD7u, 64u);
 	AppendIndirectBuffer(cmd, fault_page, static_cast<uint32_t>(ib_words.size()));
 	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
 	gpu.Submit(cmd);
 
 	const bool reached_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 1500);
-	gate_open.store(true, std::memory_order_release);
+	gate.Release();
 	WriteGuestU64(probe_lbl, 1ull);
 	gpu.WaitForIdle();
 
@@ -347,37 +321,27 @@ void TestCrossPageBoundaryRead(RenderContext& renderer, uint64_t base_addr) {
 	AppendWriteData32(ib_words, result_addr, 0xB00DA711u);
 	StageIndirectBufferWithDma(renderer, ib_src, cross_ib, ib_words, true);
 
-	std::binary_semaphore entered {0};
-	std::atomic<bool>     gate_open {false};
-	std::atomic<bool>     gate_exited {false};
+	std::vector<uint32_t> cmd;
+	ReadbackExecutorGate gate(gpu);
 
 	ScopeExit cleanup {[&] {
 		WriteGuestU64(probe_lbl, 1ull);
-		gate_open.store(true, std::memory_order_release);
+		gate.Release();
 		gpu.WaitForIdle();
 	}};
 
-	gpu.SendCommand([&] {
-		entered.release();
-		while (!gate_open.load(std::memory_order_acquire)) {
-			RunUrgentCommandsWhileWaiting();
-			std::this_thread::yield();
-		}
-		gate_exited.store(true, std::memory_order_release);
-	});
-	Require(entered.try_acquire_for(std::chrono::seconds(5)), "cross-page executor did not enter gate");
+	Require(gate.Arm() && gate.WaitForEntry(std::chrono::seconds(5)), "cross-page executor did not enter gate");
 
-	std::vector<uint32_t> cmd;
 	AppendDmaFill(cmd, adj_after, 0xC7055AD7u, 64u);
 	AppendIndirectBuffer(cmd, cross_ib, static_cast<uint32_t>(ib_words.size()));
 	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
 	gpu.Submit(cmd);
 
 	const bool cp_reached_probe_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 1500);
-	const bool gate_still_held              = !gate_exited.load(std::memory_order_acquire);
+	const bool gate_still_held              = !gate.HasExited();
 
 	WriteGuestU64(probe_lbl, 1ull);
-	gate_open.store(true, std::memory_order_release);
+	gate.Release();
 	gpu.WaitForIdle();
 
 	buffers.ReadMemory(adj_after, 64u, false, false);
@@ -410,26 +374,19 @@ void TestCrossQueueOverlappingProducerSynchronizes(RenderContext& renderer, uint
 
 	StageIndirectBufferWithDma(renderer, ib_src_old, ib_page, ib_old, true);
 
-	std::binary_semaphore entered {0};
-	std::atomic<bool>     gate_open {false};
+	std::vector<uint32_t> compute_cmd;
+	std::vector<uint32_t> gfx_cmd;
+	ReadbackExecutorGate gate(gpu);
 
 	ScopeExit cleanup {[&] {
 		WriteGuestU64(stage_lbl, 1ull);
 		WriteGuestU64(probe_lbl, 1ull);
-		gate_open.store(true, std::memory_order_release);
+		gate.Release();
 		gpu.WaitForIdle();
 	}};
 
-	gpu.SendCommand([&] {
-		entered.release();
-		while (!gate_open.load(std::memory_order_acquire)) {
-			RunUrgentCommandsWhileWaiting();
-			std::this_thread::yield();
-		}
-	});
-	Require(entered.try_acquire_for(std::chrono::seconds(5)), "cross-queue executor did not enter gate");
+	Require(gate.Arm() && gate.WaitForEntry(std::chrono::seconds(5)), "cross-queue executor did not enter gate");
 
-	std::vector<uint32_t> compute_cmd;
 	AppendDmaCopy(compute_cmd, ib_page, ib_src_new, bytes);
 	AppendWaitRegMem64Equal(compute_cmd, stage_lbl, 1ull);
 	gpu.SubmitCompute(0x20, compute_cmd);
@@ -437,13 +394,12 @@ void TestCrossQueueOverlappingProducerSynchronizes(RenderContext& renderer, uint
 	Require(WaitForBlockedAddress(gpu, stage_lbl, 5000),
 	        "compute queue did not emit overlapping DMA before staging wait");
 
-	std::vector<uint32_t> gfx_cmd;
 	AppendIndirectBuffer(gfx_cmd, ib_page, static_cast<uint32_t>(ib_new.size()));
 	AppendWaitRegMem64Equal(gfx_cmd, probe_lbl, 1ull);
 	gpu.Submit(gfx_cmd);
 
 	const bool bypassed_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 150);
-	gate_open.store(true, std::memory_order_release);
+	gate.Release();
 	WriteGuestU64(stage_lbl, 1ull);
 	const bool reached_after_release = WaitForBlockedAddress(gpu, probe_lbl, 5000);
 	WriteGuestU64(probe_lbl, 1ull);
@@ -482,32 +438,24 @@ void TestRemapAndPartialPageOverlap(RenderContext& renderer, uint64_t base_addr)
 	AppendWriteData32(ib_b, result_addr, 0xBBBB2222u);
 	StageIndirectBufferWithDma(renderer, ib_src_b, remap_page, ib_b, true);
 
-	std::binary_semaphore entered {0};
-	std::atomic<bool>     gate_open {false};
+	std::vector<uint32_t> cmd;
+	ReadbackExecutorGate gate(gpu);
 
 	ScopeExit cleanup {[&] {
 		WriteGuestU64(probe_lbl, 1ull);
-		gate_open.store(true, std::memory_order_release);
+		gate.Release();
 		gpu.WaitForIdle();
 	}};
 
-	gpu.SendCommand([&] {
-		entered.release();
-		while (!gate_open.load(std::memory_order_acquire)) {
-			RunUrgentCommandsWhileWaiting();
-			std::this_thread::yield();
-		}
-	});
-	Require(entered.try_acquire_for(std::chrono::seconds(5)), "remap executor did not enter gate");
+	Require(gate.Arm() && gate.WaitForEntry(std::chrono::seconds(5)), "remap executor did not enter gate");
 
-	std::vector<uint32_t> cmd;
 	AppendDmaFill(cmd, remap_page + 0x080u, 0x5A5A5A5Au, 64u);
 	AppendIndirectBuffer(cmd, remap_page, static_cast<uint32_t>(ib_b.size()));
 	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
 	gpu.Submit(cmd);
 
 	const bool bypassed_same_page = WaitForBlockedAddress(gpu, probe_lbl, 150);
-	gate_open.store(true, std::memory_order_release);
+	gate.Release();
 	const bool reached_after_release = WaitForBlockedAddress(gpu, probe_lbl, 5000);
 	WriteGuestU64(probe_lbl, 1ull);
 	gpu.WaitForIdle();
@@ -579,21 +527,16 @@ void RunBench(GraphicContext& graphics) {
 			AppendWriteData32(ib_words, result_addr, expected);
 			StageIndirectBufferWithDma(renderer, ib_src, ib_page, ib_words, true);
 
-			std::binary_semaphore entered {0};
-			std::atomic<bool>     slow_done {false};
-
-			gpu.SendCommand([&] {
-				entered.release();
-				const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(SlowMs);
-				while (std::chrono::steady_clock::now() < end) {
-					RunUrgentCommandsWhileWaiting();
-					std::this_thread::yield();
-				}
-				slow_done.store(true, std::memory_order_release);
-			});
-			Require(entered.try_acquire_for(std::chrono::seconds(5)), "bench executor did not enter slow op");
-
 			std::vector<uint32_t> cmd;
+			ReadbackExecutorGate gate(gpu);
+			ScopeExit cleanup {[&] {
+				WriteGuestU64(probe_lbl, 1ull);
+				gate.Release();
+				gpu.WaitForIdle();
+			}};
+			Require(gate.Arm(std::chrono::milliseconds(SlowMs)) && gate.WaitForEntry(std::chrono::seconds(5)),
+			        "bench executor did not enter slow op");
+
 			AppendDmaFill(cmd, adj_page, 0xAD000000u + static_cast<uint32_t>(it), 64u);
 			AppendIndirectBuffer(cmd, ib_page, static_cast<uint32_t>(ib_words.size()));
 			AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
@@ -602,7 +545,7 @@ void RunBench(GraphicContext& graphics) {
 			gpu.Submit(cmd);
 			const bool reached = WaitForBlockedAddress(gpu, probe_lbl, 2000);
 			const auto t1      = Common::SteadyNs();
-			const bool before  = !slow_done.load(std::memory_order_acquire);
+			const bool before  = !gate.HasExited();
 
 			WriteGuestU64(probe_lbl, 1ull);
 			gpu.WaitForIdle();
@@ -646,21 +589,16 @@ void RunBench(GraphicContext& graphics) {
 
 			StageIndirectBufferWithDma(renderer, ib_src_old, ib_page, ib_old, true);
 
-			std::binary_semaphore entered {0};
-			std::atomic<bool>     slow_done {false};
-
-			gpu.SendCommand([&] {
-				entered.release();
-				const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(SlowMs);
-				while (std::chrono::steady_clock::now() < end) {
-					RunUrgentCommandsWhileWaiting();
-					std::this_thread::yield();
-				}
-				slow_done.store(true, std::memory_order_release);
-			});
-			Require(entered.try_acquire_for(std::chrono::seconds(5)), "overlap bench did not enter slow op");
-
 			std::vector<uint32_t> cmd;
+			ReadbackExecutorGate gate(gpu);
+			ScopeExit cleanup {[&] {
+				WriteGuestU64(probe_lbl, 1ull);
+				gate.Release();
+				gpu.WaitForIdle();
+			}};
+			Require(gate.Arm(std::chrono::milliseconds(SlowMs)) && gate.WaitForEntry(std::chrono::seconds(5)),
+			        "overlap bench did not enter slow op");
+
 			AppendDmaCopy(cmd, ib_page, ib_src_new, bytes);
 			AppendIndirectBuffer(cmd, ib_page, static_cast<uint32_t>(ib_new.size()));
 			AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
@@ -669,7 +607,7 @@ void RunBench(GraphicContext& graphics) {
 			gpu.Submit(cmd);
 			const bool reached = WaitForBlockedAddress(gpu, probe_lbl, 2000);
 			const auto t1      = Common::SteadyNs();
-			const bool waited  = slow_done.load(std::memory_order_acquire);
+			const bool waited  = gate.HasExited();
 
 			WriteGuestU64(probe_lbl, 1ull);
 			gpu.WaitForIdle();

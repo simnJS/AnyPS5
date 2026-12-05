@@ -615,6 +615,63 @@ void GuestGpu::ExecuteSync(Common::UniqueFunction<void>&& command) {
 	WaitForExecution();
 }
 
+#if defined(KYTY_READBACK_TEST_GATE)
+struct ReadbackExecutorGate::State {
+	State(GuestGpu& owner, std::chrono::milliseconds hold) : owner(owner), hold(hold) {}
+	GuestGpu& owner;
+	const std::chrono::milliseconds hold;
+	std::binary_semaphore entered {0};
+	std::atomic_bool released {false};
+	std::atomic_bool exited {false};
+};
+
+std::atomic<std::shared_ptr<ReadbackExecutorGate::State>> ReadbackExecutorGate::s_armed;
+static std::atomic_bool g_readback_gate_used {false};
+
+ReadbackExecutorGate::~ReadbackExecutorGate() {
+	Release();
+	if (auto state = m_state) s_armed.compare_exchange_strong(state, {});
+}
+
+bool ReadbackExecutorGate::Arm(std::chrono::milliseconds hold) {
+	if (m_state || !m_gpu.Pipelined()) return false;
+	auto state = std::make_shared<State>(m_gpu, hold);
+	std::shared_ptr<State> unarmed;
+	if (!s_armed.compare_exchange_strong(unarmed, state)) return false;
+	m_state = std::move(state);
+	g_readback_gate_used.store(true, std::memory_order_release);
+	(m_gpu.m_resolving ? m_gpu.m_resolved : m_gpu.m_operations).Interrupt();
+	return true;
+}
+
+bool ReadbackExecutorGate::WaitForEntry(std::chrono::milliseconds timeout) const {
+	return m_state && m_state->entered.try_acquire_for(timeout);
+}
+
+bool ReadbackExecutorGate::HasExited() const noexcept {
+	return !m_state || m_state->exited.load(std::memory_order_acquire);
+}
+
+void ReadbackExecutorGate::Release() noexcept {
+	if (m_state) m_state->released.store(true, std::memory_order_release);
+}
+
+void ReadbackExecutorGate::Service(GuestGpu& gpu) {
+	if (!g_readback_gate_used.load(std::memory_order_acquire)) return;
+	auto state = s_armed.load(std::memory_order_acquire);
+	if (!state || &state->owner != &gpu) return;
+	using Clock = std::chrono::steady_clock;
+	const auto deadline = state->hold.count() == 0 ? Clock::time_point::max() : Clock::now() + state->hold;
+	state->entered.release();
+	while (!state->released.load(std::memory_order_acquire) && Clock::now() < deadline) {
+		RunUrgentCommandsWhileWaiting();
+		std::this_thread::yield();
+	}
+	state->exited.store(true, std::memory_order_release);
+	s_armed.compare_exchange_strong(state, {});
+}
+#endif
+
 void GuestGpu::ExecutionThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuExecute");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::Execution);
@@ -632,6 +689,9 @@ void GuestGpu::ExecutionThread() {
 #endif
 	auto& operations = m_resolving ? m_resolved : m_operations;
 	for (;;) {
+#if defined(KYTY_READBACK_TEST_GATE)
+		ReadbackExecutorGate::Service(*this);
+#endif
 		if (m_urgent_pending.load(std::memory_order_relaxed) != 0) {
 			KYTY_FRAME_STAGE(Urgent);
 			RunUrgentCommands();
@@ -654,6 +714,9 @@ void GuestGpu::ExecutionThread() {
 			KYTY_FRAME_STAGE(Urgent);
 			RunUrgentCommands();
 		}
+#if defined(KYTY_READBACK_TEST_GATE)
+		ReadbackExecutorGate::Service(*this);
+#endif
 		if (!m_resolving && operation->kind != GpuOperationKind::Callback) {
 			const auto* next = operations.TryPeek();
 			operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);

@@ -259,6 +259,27 @@ private:
 	std::jthread m_thread;
 
 	friend class CommandProcessor;
+	friend class ReadbackExecutorGate;
+};
+
+class ReadbackExecutorGate final {
+public:
+	explicit ReadbackExecutorGate(GuestGpu& gpu) : m_gpu(gpu) {}
+	~ReadbackExecutorGate();
+	KYTY_CLASS_NO_COPY(ReadbackExecutorGate);
+
+	[[nodiscard]] bool Arm(std::chrono::milliseconds hold = {});
+	[[nodiscard]] bool WaitForEntry(std::chrono::milliseconds timeout) const;
+	[[nodiscard]] bool HasExited() const noexcept;
+	void Release() noexcept;
+
+private:
+	friend class GuestGpu;
+	struct State;
+	static void Service(GuestGpu& gpu);
+	static std::atomic<std::shared_ptr<State>> s_armed;
+	GuestGpu& m_gpu;
+	std::shared_ptr<State> m_state;
 };
 }
 
