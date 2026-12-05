@@ -61,6 +61,7 @@ unsigned g_jobs_peak = 0;
 unsigned g_jobs_limit = 1;
 uint64_t g_finished_pipelines = 0;
 const char* g_four_job_marker = nullptr;
+const char* g_stop_marker = nullptr;
 std::atomic<int> g_signal {0};
 static_assert(std::atomic<int>::is_always_lock_free);
 PFN_vkGetPipelineKeyKHR g_get_pipeline_key = nullptr;
@@ -697,6 +698,7 @@ static int PrecacheMain(int argc, char** argv) {
 	const unsigned workers = std::min(cpus, EnvCount("KYTY_PRECACHE_WORKERS", legacy_limit ? threads : cpus));
 	g_jobs_limit = legacy_limit ? std::min(workers, legacy_limit) : workers;
 	g_four_job_marker = std::getenv("KYTY_PRECACHE_FOUR_JOB_MARKER");
+	g_stop_marker     = std::getenv("KYTY_PRECACHE_STOP_MARKER");
 	auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
 	g_create_compute_pipelines = dispatcher.vkCreateComputePipelines;
 	dispatcher.vkCreateComputePipelines = CreateComputePipelines;
@@ -728,6 +730,9 @@ static int PrecacheMain(int argc, char** argv) {
 		bool draining = false;
 		for (int second = 0; ; second++) {
 			std::this_thread::sleep_for(std::chrono::seconds(1));
+			if (g_stop_marker && g_signal.load(std::memory_order_relaxed) == 0 && access(g_stop_marker, F_OK) == 0) {
+				g_signal.store(SIGINT, std::memory_order_relaxed);
+			}
 			if (!draining && (g_signal.load(std::memory_order_relaxed) != 0 || second >= limit)) {
 				cache.StopManifestAdmission();
 				draining = true;

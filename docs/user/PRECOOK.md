@@ -207,7 +207,7 @@ It finishes when the log ends with `kyty_precache: done`. Read the exit code wit
 | 12 | This GPU or driver is not the one given by `--expected-device` |
 | 3 | The Vulkan device could not be created |
 
-**To stop it, send one SIGTERM to `kyty_precache`** (`pkill -TERM -x kyty_precache`). It stops taking work, finishes the compilations that run, saves, and exits; running it again resumes. Never kill it hard, and never stop it twice in a row: the driver only writes the index of its disk cache when the process ends on its own, and a hard kill throws away hours of compilation.
+**To stop it, send one SIGTERM to `kyty_precache`** (`pkill -TERM -x kyty_precache`). It stops taking work, finishes the compilations that run, saves, and exits; running it again resumes. Never kill it hard, and never stop it twice in a row: the driver only writes the index of its disk cache when the process ends on its own, and a hard kill throws away hours of compilation. On Windows, **Stop and save** in `precook_gui.py` does the same: it creates the file named by `KYTY_PRECACHE_STOP_MARKER`, which `kyty_precache` checks every second, and the run exits with code 130.
 
 Progress is in the log: `kyty_precache: 125 s, queued modules …, queued pipelines …, modules done …` every five seconds, and `Pipeline manifest: idle at …` with the totals when the queue is empty.
 
