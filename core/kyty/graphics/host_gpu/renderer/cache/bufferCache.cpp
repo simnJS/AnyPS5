@@ -4578,6 +4578,7 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 		uint64_t marked = 0;
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
+			NoteGpuLines(start, finish - start);
 			m_memory_tracker.MarkRegionAsGpuModifiedUnlessCpuDirty(start, finish - start, [&](uint64_t page, uint64_t bytes) {
 				const auto first = std::max(page, start);
 				const auto last  = std::min(page + bytes, finish);
@@ -4586,6 +4587,9 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 					NoteGpuModifiedChange(first, last - first, true);
 				}
 			});
+			if (marked < finish - start) {
+				ForgetCurrentGpuLines(start, finish - start);
+			}
 		}
 		g_write_block_stats.address_bytes.fetch_add(finish - start, std::memory_order_relaxed);
 		g_write_block_stats.address_cpu_dirty_bytes.fetch_add(finish - start - std::min(marked, finish - start),
