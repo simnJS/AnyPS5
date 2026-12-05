@@ -77,6 +77,11 @@ struct BufferCacheTestAccess {
 		const BufferCache::ReadbackQueueRead::Follower follower {.page = page};
 		cache.CompleteFollowerPages(std::span(&follower, 1));
 	}
+
+	static std::array<uint64_t, 2> ReadAhead(const BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		const auto span = cache.ReadAheadRange(vaddr, size);
+		return {span.begin, span.size};
+	}
 };
 
 }
@@ -564,6 +569,36 @@ const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& 
 	return nullptr;
 }
 
+const char* CheckReadAheadReachesPagesBelow(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
+	const auto below = block + 8 * Page;
+	const auto fault = block + 10 * Page + 16;
+	const auto clear = [&] {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, below, 4 * Page, below, below + 4 * Page);
+	};
+	(void)buffers.ObtainRange(below, 3 * Page, true);
+	scheduler.Flush();
+	const auto descending = BufferCacheTestAccess::ReadAhead(buffers, fault, 1);
+	if (descending[0] != below || descending[0] + descending[1] < fault + 1) {
+		clear();
+		return "a guest fault did not read back the GPU-written pages below it";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, block + 9 * Page, Page);
+	const auto gap = BufferCacheTestAccess::ReadAhead(buffers, fault, 1);
+	if (gap[0] != fault) {
+		clear();
+		return "reading back below a guest fault crossed a page the GPU did not write";
+	}
+	clear();
+	const auto untouched = BufferCacheTestAccess::ReadAhead(buffers, fault, 1);
+	if (untouched[0] != fault || untouched[1] != 1) {
+		return "a guest fault on a clean page did not read only its own bytes";
+	}
+	if (buffers.IsRegionGpuModified(below, 4 * Page)) {
+		return "the read-behind check left its pages GPU-dirty";
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -622,6 +657,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckReadAheadReachesPagesBelow(scheduler, buffers, BlockAt(address, 1)));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

@@ -409,7 +409,11 @@ private:
 	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr,
 	                                  const InFlightReadback* reserve_inflight = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
+	struct ReadAheadSpan {
+		uint64_t begin = 0;
+		uint64_t size  = 0;
+	};
+	[[nodiscard]] ReadAheadSpan ReadAheadRange(uint64_t vaddr, uint64_t size) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;

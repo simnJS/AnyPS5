@@ -816,10 +816,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			if (trace) trace->path = "gpu_feedback";
 			return;
 		}
-		const auto read_size = guest_fault ? ReadAheadSize(vaddr, size) : size;
-
-		const auto pages_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-		const auto pages_end   = Common::AlignUp(vaddr + read_size, TRACKER_PAGE_SIZE);
+		const auto read        = guest_fault ? ReadAheadRange(vaddr, size) : ReadAheadSpan {vaddr, size};
+		const auto pages_begin = Common::AlignDown(read.begin, TRACKER_PAGE_SIZE);
+		const auto pages_end   = Common::AlignUp(read.begin + read.size, TRACKER_PAGE_SIZE);
 		const auto read_inflight = [&] {
 			std::lock_guard readback_lock(m_readback_state_mutex);
 			return InFlightReadbackTick(pages_begin, pages_end);
@@ -833,14 +832,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 				return readback.tick <= inflight;
 			});
 		}
-		const bool downloaded = DownloadMemory<false>(vaddr, read_size, trace);
+		const bool downloaded = DownloadMemory<false>(read.begin, read.size, trace);
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
 			const bool clear_gpu = downloaded || !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin);
 			if (clear_gpu && is_write) {
 				HandOverGpuToCpu(vaddr, size, pages_begin, pages_end);
 			} else if (clear_gpu) {
-				UnmarkGpuModified(vaddr, read_size);
+				UnmarkGpuModified(read.begin, read.size);
 			} else if (is_write) {
 				m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			}
@@ -1026,6 +1025,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	KYTY_FRAME_STAGE(Readback);
 	auto&             gpu         = m_scheduler.Context().GetGpu();
 	uint64_t          tick        = 0;
+	uint64_t          read_begin  = vaddr;
 	uint64_t          read_size   = size;
 	uint64_t          pages_begin = 0;
 	uint64_t          pages_end   = 0;
@@ -1087,9 +1087,11 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			if (trace) trace->path = "feedback";
 			return;
 		}
-		read_size    = guest_fault && !command_processor ? ReadAheadSize(vaddr, size) : size;
-		pages_begin  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-		pages_end    = Common::AlignUp(vaddr + read_size, TRACKER_PAGE_SIZE);
+		const auto read = guest_fault && !command_processor ? ReadAheadRange(vaddr, size) : ReadAheadSpan {vaddr, size};
+		read_begin   = read.begin;
+		read_size    = read.size;
+		pages_begin  = Common::AlignDown(read_begin, TRACKER_PAGE_SIZE);
+		pages_end    = Common::AlignUp(read_begin + read_size, TRACKER_PAGE_SIZE);
 		bool joined_clean = false;
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
@@ -1118,7 +1120,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		}
 		const InFlightReadback main_inflight {pages_begin, pages_end, m_scheduler.CurrentTick(), 0, {}};
 		if (tick == 0 &&
-		    StartReadbackQueueRead(vaddr, read_size, pages_begin, pages_end, queue_read,
+		    StartReadbackQueueRead(read_begin, read_size, pages_begin, pages_end, queue_read,
 		                           guest_read && !command_processor)) {
 			if (trace) {
 				trace->path = "copy_queue";
@@ -1132,7 +1134,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			tick = queue_read.recorded;
 			capture_load = (load_size == 4 || load_size == 8) && load_size <= pages_end - vaddr &&
 			               !m_texture_cache.IsRegionGpuModified(vaddr, load_size);
-		} else if (DownloadMemory<true>(vaddr, read_size, trace.get(), &main_inflight)) {
+		} else if (DownloadMemory<true>(read_begin, read_size, trace.get(), &main_inflight)) {
 			if (trace) trace->path = "main_queue";
 			tick = std::max(tick, main_inflight.tick);
 		}
@@ -1855,12 +1857,14 @@ void BufferCache::CompleteMainQueueRelease(uint64_t vaddr, uint64_t size, uint64
 	ReleaseReadback(vaddr, size, pages_begin, pages_end, tick, is_write);
 }
 
-uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
+BufferCache::ReadAheadSpan BufferCache::ReadAheadRange(uint64_t vaddr, uint64_t size) const {
 	static constexpr uint64_t MaxReadAhead = ReadAheadLimit;
 	const auto                faulting_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto                faulting_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	const auto                mirror_begin   = m_guest_mirror->Base();
 	const auto                limit =
-	    std::min(m_guest_mirror->Base() + m_guest_mirror->GuestSpan(), faulting_end + MaxReadAhead);
+	    std::min(mirror_begin + m_guest_mirror->GuestSpan(), faulting_end + MaxReadAhead);
+	const auto floor = faulting_begin >= mirror_begin + MaxReadAhead ? faulting_begin - MaxReadAhead : mirror_begin;
 	const auto latest_write = [&](uint64_t begin, uint64_t end) {
 		uint64_t latest = 0;
 		m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
@@ -1876,7 +1880,7 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 	std::lock_guard readback_lock(m_readback_state_mutex);
 	const auto needed = latest_write(faulting_begin, faulting_end);
 	if (needed == 0) {
-		return size;
+		return {vaddr, size};
 	}
 	const auto current = m_scheduler.CurrentTick();
 	const auto bound   = needed >= current ? UINT64_MAX : current - 1;
@@ -1895,7 +1899,22 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 		cursor += TRACKER_PAGE_SIZE;
 		end = cursor;
 	}
-	return end > faulting_end ? end - vaddr : size;
+	auto begin = faulting_begin;
+	while (begin >= floor + TRACKER_PAGE_SIZE) {
+		const auto page = begin - TRACKER_PAGE_SIZE;
+		if (m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ||
+		    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+			break;
+		}
+		const auto tick = latest_write(page, begin);
+		if (tick == 0 || tick > bound) {
+			break;
+		}
+		begin = page;
+	}
+	const auto read_begin = begin < faulting_begin ? begin : vaddr;
+	const auto read_end   = end > faulting_end ? end : vaddr + size;
+	return {read_begin, read_end - read_begin};
 }
 
 bool BufferCache::NoteRefaultedBlocks(uint64_t vaddr, uint64_t size) {
