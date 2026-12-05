@@ -2911,6 +2911,24 @@ if(MINGW)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
             PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*repeated fatal exceptions reached the next handler"
             FAIL_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*FATAL: unhandled exception 0xc000001d")
+        add_test(NAME windows_crash_exits_after_report COMMAND windows_backtrace_report_tests exit-after-report)
+        set_tests_properties(windows_crash_exits_after_report PROPERTIES TIMEOUT 40
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000005[^~]*all threads:[^~]*the process ended with 0xc0000005"
+            FAIL_REGULAR_EXPRESSION "still running")
+        add_test(NAME windows_crash_abort_exits_after_report COMMAND windows_backtrace_report_tests abort-exits-after-report)
+        set_tests_properties(windows_crash_abort_exits_after_report PROPERTIES TIMEOUT 40
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+            PASS_REGULAR_EXPRESSION "FATAL: abort[(][)] [(]SIGABRT[)] on thread[^~]*all threads:[^~]*libc fatal exit[^~]*the process ended with 0xc0000409"
+            FAIL_REGULAR_EXPRESSION "still running")
+        add_test_executable(windows_invalid_parameter_report_tests ${LIBS_INCLUDE_DIR}/tests/WindowsInvalidParameterReport.cpp)
+        add_dependencies(windows_invalid_parameter_report_tests libc)
+        configure_host_test_executable(windows_invalid_parameter_report_tests)
+        add_test(NAME windows_crash_invalid_parameter_exits_after_report COMMAND windows_invalid_parameter_report_tests $<TARGET_FILE:libc>)
+        set_tests_properties(windows_crash_invalid_parameter_exits_after_report PROPERTIES TIMEOUT 40
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+            PASS_REGULAR_EXPRESSION "FATAL: UCRT invalid parameter on thread[^~]*all threads:[^~]*libc fatal exit[^~]*the process ended with 0xc0000409"
+            FAIL_REGULAR_EXPRESSION "still running;returned without ending")
         add_test(NAME windows_crash_stack_words COMMAND windows_backtrace_report_tests fault)
         set_tests_properties(windows_crash_stack_words PROPERTIES TIMEOUT 20
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_CRASH_STACK_BYTES=set:2048"

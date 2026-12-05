@@ -410,8 +410,43 @@ void RefuseUnframedFault(const std::uintptr_t rip) {
     TerminateProcess(GetCurrentProcess(), 1);
 }
 
+constexpr DWORD FatalReportMilliseconds = 20000;
+constexpr DWORD FatalExitGraceMilliseconds = 3000;
+
+HANDLE g_fatalReportWritten = nullptr;
+DWORD g_fatalExitCode = 0;
+std::atomic<DWORD> g_reportingThread{0};
+
+bool ClaimFatalReport() {
+    DWORD firstReporter = 0;
+    const DWORD currentThread = GetCurrentThreadId();
+    if (g_reportingThread.compare_exchange_strong(firstReporter, currentThread)) return true;
+    if (firstReporter == currentThread) return false;
+    Sleep(INFINITE);
+    return false;
+}
+
+DWORD WINAPI EndAfterFatalReport(LPVOID) {
+    WaitForSingleObject(g_fatalReportWritten, FatalReportMilliseconds);
+    Sleep(FatalExitGraceMilliseconds);
+    TerminateProcess(GetCurrentProcess(), g_fatalExitCode);
+    return 0;
+}
+
+void ArmFatalExit(const DWORD code) {
+    if (IsDebuggerPresent()) return;
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&EndAfterFatalReport), &self)) return;
+    g_fatalReportWritten = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_fatalReportWritten == nullptr) return;
+    g_fatalExitCode = code;
+    HANDLE thread = CreateThread(nullptr, 64 * 1024, EndAfterFatalReport, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (thread == nullptr) return;
+    SetThreadDescription(thread, L"libc fatal exit");
+    CloseHandle(thread);
+}
+
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
-    static std::atomic<DWORD> reportingThread{0};
     const auto unframedSite = RedZoneGate::FaultSite(info);
     const auto served = [&](const bool handled) {
         if (handled && unframedSite != 0) RefuseUnframedFault(unframedSite);
@@ -437,12 +472,8 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!IsFatal(record->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
-    DWORD firstReporter = 0;
-    const DWORD currentThread = GetCurrentThreadId();
-    if (!reportingThread.compare_exchange_strong(firstReporter, currentThread)) {
-        if (firstReporter == currentThread) return EXCEPTION_CONTINUE_SEARCH;
-        Sleep(INFINITE);
-    }
+    if (!ClaimFatalReport()) return EXCEPTION_CONTINUE_SEARCH;
+    ArmFatalExit(record->ExceptionCode);
     LibcRunEndFlush_nid_no_patch();
     const auto* context = info->ContextRecord;
     char line[MAX_PATH + 64];
@@ -559,6 +590,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     ReportAllThreads();
     LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
+    if (g_fatalReportWritten != nullptr) SetEvent(g_fatalReportWritten);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -741,14 +773,25 @@ void ReportBacktrace(const char* what, bool reportThreads) {
     std::fflush(stderr);
 }
 
-void AbortSignalHandler(int) {
-    ReportBacktrace("abort() (SIGABRT)", true);
+void ReportFatalCrt(const char* what, const DWORD exitCode) {
+    if (!ClaimFatalReport()) return;
+    ArmFatalExit(exitCode);
+    LibcRunEndFlush_nid_no_patch();
+    ReportBacktrace(what, true);
     LibcRunFailureReports_nid_no_patch();
+    std::fflush(stderr);
+    if (g_fatalReportWritten != nullptr) SetEvent(g_fatalReportWritten);
+    if (!IsDebuggerPresent()) TerminateProcess(GetCurrentProcess(), exitCode);
+}
+
+void AbortSignalHandler(int) {
+    const DWORD exitCode = (_set_abort_behavior(0, 0) & _CALL_REPORTFAULT) != 0 ? STATUS_STACK_BUFFER_OVERRUN : 3;
+    if (!IsDebuggerPresent()) _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    ReportFatalCrt("abort() (SIGABRT)", exitCode);
 }
 
 void InvalidParameterHandler(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, std::uintptr_t) {
-    ReportBacktrace("UCRT invalid parameter", true);
-    LibcRunFailureReports_nid_no_patch();
+    ReportFatalCrt("UCRT invalid parameter", STATUS_STACK_BUFFER_OVERRUN);
 }
 
 // Static destruction runs on the thread that ends the process (ExitProcess -> DLL_PROCESS_DETACH),
