@@ -3243,48 +3243,75 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	m_active_lists.clear();
 	m_active.clear();
 	Retire();
+	auto& textures = m_context.GetTextureCache();
+	m_changes.clear();
 	{
 		std::scoped_lock lock {Image::heap_mutex};
-		m_changes.assign(Image::heap_changes.begin(), Image::heap_changes.end());
+		std::swap(m_changes, Image::heap_changes);
 	}
-	std::ranges::sort(m_changes, {}, &Image::HeapChange::serial);
-	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
-		const auto id = CurrentImage(change);
-		if (id) m_away.emplace_back(change.serial, id);
-		return static_cast<bool>(id);
-	});
-	ForEachChanged([&](uint32_t index) {
-		m_away.emplace_back(m_elements[index].serial, m_elements[index].image);
-	});
-	std::ranges::sort(m_away);
-	m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
-	auto& textures = m_context.GetTextureCache();
-	Image::Barriers pending;
-	std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
-		auto* image = textures.m_slot_images.try_get(away.second);
-		if (image == nullptr || image->serial != away.first ||
-		    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+	if (!m_changes.empty()) {
+		std::ranges::sort(m_changes, [](const Image::HeapChange& a, const Image::HeapChange& b) {
+			return a.serial != b.serial ? a.serial < b.serial : (!a.layout_only && b.layout_only);
+		});
+		const auto [first, last] = std::ranges::unique(m_changes, {}, &Image::HeapChange::serial);
+		m_changes.erase(first, last);
+		std::vector<Image::HeapChange> keep;
+		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
+			const auto id = CurrentImage(change);
+			if (!id) {
+				keep.push_back(change);
+				return false;
+			}
+			m_away.emplace_back(change.serial, id);
+			auto& image = textures.m_slot_images[id];
+			if (change.layout_only && !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
+				image.tick_accessed_last = textures.m_gc_tick;
+			} else {
+				keep.push_back(change);
+			}
 			return true;
+		});
+		if (!m_changes.empty()) {
+			ForEachChanged([&](uint32_t index) {
+				m_away.emplace_back(m_elements[index].serial, m_elements[index].image);
+			});
+			m_changes.clear();
 		}
-		if (image->binding.is_target || image->binding.shader_write ||
-		    image->binding.force_general) {
-			return false;
+		if (!keep.empty()) {
+			std::scoped_lock lock {Image::heap_mutex};
+			Image::heap_changes.insert(Image::heap_changes.end(), keep.begin(), keep.end());
 		}
-		auto barriers = image->GetBarriers(
-		    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
-		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
-		    std::nullopt);
-		if (!barriers.empty()) {
-			++cost.transits;
-			pending.insert(pending.end(), barriers.begin(), barriers.end());
+	}
+	if (!m_away.empty()) {
+		std::ranges::sort(m_away);
+		m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
+		Image::Barriers pending;
+		std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
+			auto* image = textures.m_slot_images.try_get(away.second);
+			if (image == nullptr || image->serial != away.first ||
+			    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+				return true;
+			}
+			if (image->binding.is_target || image->binding.shader_write ||
+			    image->binding.force_general) {
+				return false;
+			}
+			auto barriers = image->GetBarriers(
+			    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+			    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+			    std::nullopt);
+			if (!barriers.empty()) {
+				++cost.transits;
+				pending.insert(pending.end(), barriers.begin(), barriers.end());
+			}
+			return true;
+		});
+		if (!pending.empty()) {
+			buffer.EndRendering();
+			vk::DependencyInfo dependency {};
+			dependency.setImageMemoryBarriers(pending);
+			buffer.Handle().pipelineBarrier2(dependency);
 		}
-		return true;
-	});
-	if (!pending.empty()) {
-		buffer.EndRendering();
-		vk::DependencyInfo dependency {};
-		dependency.setImageMemoryBarriers(pending);
-		buffer.Handle().pipelineBarrier2(dependency);
 	}
 	lap(cost.transit_barriers);
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,

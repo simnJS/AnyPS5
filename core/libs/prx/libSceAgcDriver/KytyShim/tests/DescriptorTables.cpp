@@ -27,6 +27,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -1724,6 +1725,34 @@ void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t 
 	Check(bound == Slots, "slot barriers: every new texture binds through the heap");
 	Check(uploaded == Slots, "slot barriers: every new texture holds its guest texels");
 	Check(rebind_barriers <= 4u, "slot barriers: the new slots of a tick share one barrier batch");
+
+	const auto pinned_id = ImageHeapTestAccess::BoundImage(heap, values[0]);
+	Check(static_cast<bool>(pinned_id), "slot barriers: first slot has a bound image");
+	if (pinned_id) {
+		auto& pinned_image = textures.GetImage(pinned_id);
+		pinned_image.LayoutChanged(true, true);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		bool layout_only_consumed = false;
+		{
+			std::scoped_lock lock {Image::heap_mutex};
+			layout_only_consumed = Image::heap_changes.empty();
+		}
+		Check(layout_only_consumed,
+		      "slot barriers: Commit consumes handled layout-only heap change without leaving rebind work");
+
+		pinned_image.LayoutChanged(true, false);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		bool state_change_kept = false;
+		{
+			std::scoped_lock lock {Image::heap_mutex};
+			state_change_kept = !Image::heap_changes.empty();
+		}
+		Check(state_change_kept,
+		      "slot barriers: Commit retains non-layout-only heap change for subsequent Rebind");
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+	}
+
 	finish(layout.value);
 }
 
