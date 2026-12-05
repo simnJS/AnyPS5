@@ -21,6 +21,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1688,7 +1689,18 @@ int run(const Options& options) {
     return replay.unfinished == 0 ? 0 : 3;
 }
 
-void configureEnvironment(const Options& options) {
+struct ColdDriverCacheGuard {
+    std::filesystem::path dir;
+    void Cleanup() noexcept {
+        if (dir.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+        dir.clear();
+    }
+    ~ColdDriverCacheGuard() { Cleanup(); }
+};
+
+void configureEnvironment(const Options& options, ColdDriverCacheGuard& cold_driver_cache) {
     if (options.strict && !options.shaders && options.submits == 0) {
 #ifdef _WIN32
         const auto fallbacks = _putenv_s("KYTY_FALLBACKS", "0");
@@ -1700,14 +1712,38 @@ void configureEnvironment(const Options& options) {
         if (fallbacks != 0) throw std::runtime_error("frame replay: cannot disable Kyty renderer fallbacks");
         if (pipelines != 0) throw std::runtime_error("frame replay: cannot require Kyty pipeline waits");
     }
+    std::string cache_path;
+    if (options.coldPipelines) {
+        std::error_code ec;
+        const auto base = std::filesystem::temp_directory_path(ec);
+        if (!ec) {
+            const auto stamp = static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            const auto tag = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&options));
+            const auto dir = base / ("anyps5-cold-gl-" + std::to_string(stamp) + "-" + std::to_string(tag));
+            if (std::filesystem::create_directories(dir, ec) || !ec) {
+                cold_driver_cache.dir = dir;
+                cache_path = dir.string();
+            }
+        }
+    }
 #ifdef _WIN32
     _putenv_s("APS5_FRAME_CAPTURE", "");
     _putenv_s("APS5_HEADLESS_PIPELINE_CACHE", options.coldPipelines ? "" : "1");
     _putenv_s("APS5_REPLAY_WAIT_MANIFEST", options.waitManifest ? "1" : "");
+    if (options.coldPipelines) {
+        _putenv_s("__GL_SHADER_DISK_CACHE", "0");
+        if (!cache_path.empty()) _putenv_s("__GL_SHADER_DISK_CACHE_PATH", cache_path.c_str());
+    }
 #else
     unsetenv("APS5_FRAME_CAPTURE");
-    if (options.coldPipelines) unsetenv("APS5_HEADLESS_PIPELINE_CACHE");
-    else setenv("APS5_HEADLESS_PIPELINE_CACHE", "1", 1);
+    if (options.coldPipelines) {
+        unsetenv("APS5_HEADLESS_PIPELINE_CACHE");
+        setenv("__GL_SHADER_DISK_CACHE", "0", 1);
+        if (!cache_path.empty()) setenv("__GL_SHADER_DISK_CACHE_PATH", cache_path.c_str(), 1);
+    } else {
+        setenv("APS5_HEADLESS_PIPELINE_CACHE", "1", 1);
+    }
     if (options.waitManifest) setenv("APS5_REPLAY_WAIT_MANIFEST", "1", 1);
     else unsetenv("APS5_REPLAY_WAIT_MANIFEST");
 #endif
@@ -1746,8 +1782,9 @@ int main(int argc, char** argv) {
     if (options.directory.empty()) return usage();
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;
+    ColdDriverCacheGuard cold_driver_cache;
     try {
-        configureEnvironment(options);
+        configureEnvironment(options, cold_driver_cache);
         code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : run(options);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
@@ -1759,8 +1796,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
             if (code == 0) code = 2;
         }
+        cold_driver_cache.Cleanup();
         if (code == 0) return 0;
     }
+    cold_driver_cache.Cleanup();
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(code);
