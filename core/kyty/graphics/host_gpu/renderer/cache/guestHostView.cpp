@@ -53,6 +53,17 @@ uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bit
 	return UINT32_MAX;
 }
 
+bool WindowsViewImports() noexcept {
+#ifdef _WIN32
+#ifndef ANYPS5_KYTY_DLL
+	if (LibKernel::Memory::WindowsSparseDirectShadowEnabled()) return false;
+#endif
+	return true;
+#else
+	return false;
+#endif
+}
+
 }
 
 bool HostImportAuditEnabled() noexcept {
@@ -303,7 +314,54 @@ void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 	    guest, bytes, why));
 }
 
+uint64_t GuestHostView::Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import) {
+	std::lock_guard lock(m_hosted_mutex);
+	const auto      next = m_shareable.upper_bound(host);
+	if (next != m_shareable.begin()) {
+		auto&       hosted     = m_hosted.at(std::prev(next)->second);
+		const auto& allocation = hosted.allocation;
+		if (host < allocation.host + allocation.bytes) {
+			const auto offset = static_cast<uint64_t>(host - allocation.host);
+			import.buffer     = allocation.buffer;
+			import.memory     = allocation.memory;
+			import.address    = allocation.address + offset;
+			import.offset     = offset;
+			import.guest      = guest;
+			import.host       = host;
+			import.bytes      = std::min(bytes, allocation.bytes - offset);
+			hosted.users++;
+			return import.bytes;
+		}
+	}
+	return next == m_shareable.end() ? bytes : std::min(bytes, static_cast<uint64_t>(next->first - host));
+}
+
+void GuestHostView::Seal(const Imported& import) {
+	if (!import.memory) return;
+	std::lock_guard lock(m_hosted_mutex);
+	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
+	if (found == m_hosted.end()) return;
+	const auto at = m_shareable.find(found->second.allocation.host);
+	if (at != m_shareable.end() && at->second == found->first) m_shareable.erase(at);
+}
+
+bool GuestHostView::Unshare(Imported& import) {
+	if (!import.memory) return true;
+	Seal(import);
+	std::lock_guard lock(m_hosted_mutex);
+	const auto      found = m_hosted.find(static_cast<VkDeviceMemory>(import.memory));
+	if (found == m_hosted.end()) return true;
+	if (--found->second.users != 0) return false;
+	import = found->second.allocation;
+	m_hosted.erase(found);
+	return true;
+}
+
 void GuestHostView::Destroy(Imported& import) {
+	if (!Unshare(import)) {
+		import = {};
+		return;
+	}
 	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
 	if (import.memory) {
 		m_graphics.device.freeMemory(import.memory);
@@ -433,10 +491,17 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 		audit->run_bytes.fetch_add(bytes, std::memory_order_relaxed);
 		ReportImportAudit();
 	}
+	const bool shared = backing.owner == 0 && WindowsViewImports();
 	while (bytes != 0) {
-		const auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
-		Imported   import;
-		if (ImportPiece(host, guest, piece, backing, import, audit)) made.push_back(import);
+		auto     piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
+		Imported import;
+		if (shared) piece = Share(host, guest, piece, import);
+		if (!import.memory && ImportPiece(host, guest, piece, backing, import, audit) && shared) {
+			std::lock_guard lock(m_hosted_mutex);
+			m_hosted[static_cast<VkDeviceMemory>(import.memory)] = {.allocation = import, .users = 1};
+			m_shareable[import.host] = static_cast<VkDeviceMemory>(import.memory);
+		}
+		if (import.memory) made.push_back(import);
 		host += piece;
 		guest += piece;
 		bytes -= piece;
@@ -842,6 +907,7 @@ void GuestHostView::Publish() {
 }
 
 void GuestHostView::Retire(Imported& import, uint64_t tick) {
+	Seal(import);
 	if (!m_reached) {
 		Destroy(import);
 		return;

@@ -100,7 +100,7 @@ public:
 			const auto& import = at->second;
 			const auto  begin  = std::max(vaddr, import.guest);
 			const auto  end    = std::min(vaddr + size, import.guest + import.bytes);
-			func(begin, end - begin, import.buffer, begin - import.guest);
+			func(begin, end - begin, import.buffer, import.offset + (begin - import.guest));
 		}
 	}
 
@@ -170,11 +170,17 @@ private:
 		vk::Buffer       buffer  = nullptr;
 		vk::DeviceMemory memory  = nullptr;
 		uint64_t         address = 0;
+		uint64_t         offset  = 0;
 		uint64_t         guest   = 0;
 		uint64_t         bytes   = 0;
 		uint8_t*         host    = nullptr;
 		void*            alias   = nullptr;
 		Backing          backing {};
+	};
+
+	struct Hosted {
+		Imported allocation;
+		uint64_t users = 0;
 	};
 
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
@@ -192,6 +198,9 @@ private:
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
+	[[nodiscard]] uint64_t Share(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
+	void               Seal(const Imported& import);
+	[[nodiscard]] bool Unshare(Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
@@ -245,6 +254,9 @@ private:
 	ImportAudit   m_populated_import_audit;
 	ImportAudit   m_unchecked_import_audit;
 	std::atomic<int64_t>   m_next_import_audit_ms {};
+	std::mutex                            m_hosted_mutex;
+	std::map<VkDeviceMemory, Hosted>      m_hosted;
+	std::map<const uint8_t*, VkDeviceMemory> m_shareable;
 };
 
 }
