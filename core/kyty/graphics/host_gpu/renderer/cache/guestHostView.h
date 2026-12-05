@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/memoryTelemetry.h"
+#include "graphics/host_gpu/rangeSet.h"
 
 #include <algorithm>
 #include <atomic>
@@ -106,10 +107,11 @@ public:
 
 	template <typename Func>
 	void ForEachGap(uint64_t vaddr, uint64_t size, Func&& func) const {
+		if (size == 0) return;
 		auto done = vaddr;
-		ForEachSource(vaddr, size, [&](uint64_t begin, uint64_t bytes, vk::Buffer, uint64_t) {
+		m_covered.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
 			if (done < begin) func(done, begin);
-			done = begin + bytes;
+			done = end;
 		});
 		if (done < vaddr + size) func(done, vaddr + size);
 	}
@@ -214,6 +216,7 @@ private:
 	bool                                 m_enabled    = false;
 	std::vector<std::unique_ptr<Buffer>> m_chunks;
 	std::map<uint64_t, Imported>         m_imports;
+	RangeSet                             m_covered;
 	std::vector<uint64_t>                m_words;
 	std::atomic<uint64_t>                m_generation {0};
 	bool                                 m_reached    = false;

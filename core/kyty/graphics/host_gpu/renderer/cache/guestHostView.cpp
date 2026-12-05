@@ -139,6 +139,7 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		doomed.reserve(doomed.size() + m_imports.size());
 		for (auto& [guest, import]: m_imports) doomed.push_back(import);
 		m_imports.clear();
+		m_covered.Clear();
 		for (auto& [tick, import]: m_retired) doomed.push_back(import);
 		m_retired.clear();
 		m_retired_bytes = 0;
@@ -823,7 +824,7 @@ void GuestHostView::Publish() {
 			if (held) {
 				late.push_back(import);
 			} else {
-				m_imports.emplace(import.guest, import);
+				if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
 				taken.push_back(import);
 			}
 		}
@@ -914,6 +915,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		std::lock_guard lock(m_mutex);
 		while (at != m_imports.end() && at->first < end) {
 			doomed.push_back(at->second);
+			m_covered.Subtract(at->second.guest, at->second.bytes);
 			at = m_imports.erase(at);
 		}
 	}
@@ -943,7 +945,9 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& import: kept) m_imports.emplace(import.guest, import);
+		for (const auto& import: kept) {
+			if (m_imports.emplace(import.guest, import).second) m_covered.Add(import.guest, import.bytes);
+		}
 	}
 	for (const auto& import: kept) {
 		WriteEntries(import, true);
