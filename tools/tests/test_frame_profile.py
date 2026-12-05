@@ -375,7 +375,7 @@ class SyntheticRuns(unittest.TestCase):
             clean = frame(2, 10.0, {"dispatch": 10.0})
             partial = frame(3, 5.0, {"dispatch": 5.0}, partial=True)
             path = write(directory, [META, earlier, clean, partial, bad])
-            (directory / "autopilot.log").write_text("2020-01-01T00:00:00Z arrêt (SIGTERM)\n")
+            (directory / "autopilot.log").write_text("2020-01-01T00:00:00Z arrêt (SIGTERM)\n", encoding="utf-8")
             (directory / "stderr.log").write_text("[kyty] GPU teardown: device idle\n")
             meta, lines = frame_profile.load(path)
             summary = frame_profile.summarize(meta, lines)
