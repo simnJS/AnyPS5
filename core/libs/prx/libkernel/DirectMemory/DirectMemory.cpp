@@ -2191,11 +2191,11 @@ static std::size_t ResidentRoom(std::size_t bytes, std::size_t pageBytes) {
     return static_cast<std::size_t>(std::min<std::uint64_t>(bytes, room));
 }
 
-static bool TouchPages(std::uintptr_t start, std::uintptr_t end, std::size_t pageBytes) {
-    for (auto page = start; page < end; page += pageBytes) {
-        std::uint8_t byte = 0;
+static bool TouchPages(std::uintptr_t start, std::uintptr_t end, std::uint8_t* buffer, std::size_t spanBytes) {
+    for (auto span = start; span < end; span += spanBytes) {
+        const auto bytes = std::min<std::size_t>(spanBytes, end - span);
         SIZE_T read = 0;
-        if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(page), &byte, 1, &read) == 0 || read != 1) return false;
+        if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(span), buffer, bytes, &read) == 0 || read != bytes) return false;
     }
     return true;
 }
@@ -2214,20 +2214,22 @@ static void PopulateDirectMapping(std::uintptr_t address, std::size_t mappedByte
     constexpr std::size_t chunkBytes = std::size_t{256} << 20;
     const auto chunks = (bytes + chunkBytes - 1) / chunkBytes;
     const auto workers = std::min<std::size_t>(chunks, std::max(1u, std::thread::hardware_concurrency()));
+    const auto spanBytes = std::min<std::size_t>(std::size_t{64} << 10, bytes);
+    const auto buffers = std::make_unique_for_overwrite<std::uint8_t[]>(workers * spanBytes);
     std::atomic<std::size_t> next{0};
     std::atomic<bool> stopped{false};
-    const auto populate = [&] {
+    const auto populate = [&](std::size_t worker) {
         for (auto chunk = next++; chunk < chunks && !stopped.load(std::memory_order_relaxed); chunk = next++) {
             const auto first = address + chunk * chunkBytes;
-            if (!TouchPages(first, first + std::min(chunkBytes, bytes - chunk * chunkBytes), pageBytes)) stopped.store(true, std::memory_order_relaxed);
+            if (!TouchPages(first, first + std::min(chunkBytes, bytes - chunk * chunkBytes), buffers.get() + worker * spanBytes, spanBytes)) stopped.store(true, std::memory_order_relaxed);
         }
     };
     std::vector<std::thread> threads;
     try {
-        for (std::size_t worker = 1; worker < workers; ++worker) threads.emplace_back(populate);
+        for (std::size_t worker = 1; worker < workers; ++worker) threads.emplace_back(populate, worker);
     } catch (const std::system_error&) {
     }
-    populate();
+    populate(0);
     for (auto& thread : threads) thread.join();
 }
 #endif
