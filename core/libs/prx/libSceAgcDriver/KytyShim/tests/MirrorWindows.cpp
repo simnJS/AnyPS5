@@ -2407,6 +2407,257 @@ const char* CheckManyImports(GraphicContext& graphics) {
 	return failure;
 #endif
 }
+
+const char* CheckAliasedImports(GraphicContext& graphics) {
+#ifndef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	if (Libs::LibKernel::Memory::WindowsSparseDirectShadowEnabled()) return nullptr;
+	constexpr uint64_t Slice   = 0x10000;
+	constexpr uint64_t Slices  = 16;
+	constexpr uint64_t Half    = Slices / 2;
+	constexpr uint64_t Bytes   = Slices * Slice;
+	constexpr uint64_t Spacing = 4 * WindowsSparseMiB;
+	constexpr uint64_t Aliases = 4;
+	constexpr uint64_t Address = WindowsSparseAddress - 64 * WindowsSparseMiB;
+	const auto         first   = static_cast<int64_t>(sceKernelGetDirectMemorySize()) - static_cast<int64_t>(16 * WindowsSparseMiB);
+	const auto         alias   = [](uint64_t index) { return Address + index * Spacing; };
+	std::vector<int64_t> blocks;
+	for (uint64_t index = 0; index < Slices; index++) {
+		const auto at    = first + static_cast<int64_t>(index * Slice);
+		int64_t    block = 0;
+		if (sceKernelAllocateDirectMemory(at, at + static_cast<int64_t>(Slice), Slice, Slice, 0, &block) != 0) break;
+		blocks.push_back(block);
+		if (block != at) break;
+	}
+	const auto block_of = [](uint64_t index, uint64_t slice) { return index == 2 ? (slice + Half) % Slices : slice; };
+	std::array<uint64_t, Aliases> mapped {};
+	const auto map = [&](uint64_t index) {
+		for (; mapped[index] < Slices; mapped[index]++) {
+			const auto slice = mapped[index];
+			if (!MapWindowsDirectFixture(alias(index) + slice * Slice, Slice, first + static_cast<int64_t>(block_of(index, slice) * Slice))) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const auto verify = [&]() -> const char* {
+		if (blocks.size() != Slices || blocks.back() != first + static_cast<int64_t>((Slices - 1) * Slice)) {
+			return "could not allocate adjacent blocks of direct memory";
+		}
+		for (uint64_t index = 0; index + 1 < Aliases; index++) {
+			if (!map(index)) return "could not map the aliases of direct memory";
+		}
+		auto* guest = reinterpret_cast<uint32_t*>(alias(0));
+		for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+		RenderContext    renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) {
+			g_unchecked = "the device does not import host memory";
+			return nullptr;
+		}
+		if (!renderer.GetBufferCache().GetGuestMirror()->Holds(Address, Aliases * Spacing)) return "the aliases of direct memory lie outside the guest mirror";
+		AddressReader reader(graphics, scheduler, 16);
+		const auto    reads = [&](uint64_t guest_address) {
+			const auto page = view->Lookup(guest_address & ~(GuestHostView::PageSize - 1));
+			if (page == 0) return false;
+			reader.Record(scheduler, page + (guest_address & (GuestHostView::PageSize - 1)), 8);
+			Finish(scheduler);
+			const auto words = reader.Words(8);
+			return std::memcmp(words.data(), reinterpret_cast<const void*>(guest_address), 8) == 0;
+		};
+		const auto all_read = [&](uint64_t index) {
+			for (const auto at: {uint64_t {0}, Half * Slice - 8, Half * Slice, Bytes - 8}) {
+				if (!reads(alias(index) + at)) return false;
+			}
+			return true;
+		};
+		const auto imported = [] { return MemoryTelemetry::imported.load(std::memory_order_relaxed); };
+		const auto settle   = [&] {
+			Finish(scheduler);
+			renderer.PrepareBda(false, false);
+		};
+		const auto check = [&]() -> const char* {
+			const auto before = view->Totals();
+			const auto bytes  = imported();
+			for (uint64_t index = 0; index + 1 < Aliases; index++) {
+				for (uint64_t slice = 0; slice < Slices; slice++) {
+					if (!renderer.MapMemory(alias(index) + slice * Slice, Slice)) return "a slice of an alias of direct memory was not admitted";
+				}
+			}
+			renderer.PrepareBda(false, false);
+			if (view->Totals().refused != before.refused) return "the driver refused an import of aliased direct memory";
+			if (imported() != bytes + Bytes) return "aliases of the same direct memory were imported more than once";
+			for (uint64_t slice = 0; slice < Slices; slice++) {
+				const auto own = view->Lookup(alias(0) + slice * Slice);
+				if (own == 0 || view->Lookup(alias(1) + slice * Slice) != own ||
+				    view->Lookup(alias(2) + ((slice + Half) % Slices) * Slice) != own) {
+					return "an alias of direct memory does not read through the import of its host pages";
+				}
+			}
+			for (uint64_t index = 0; index + 1 < Aliases; index++) {
+				if (!all_read(index)) return "an alias of direct memory does not read its guest memory";
+			}
+			renderer.UnmapMemory(alias(0), Bytes);
+			settle();
+			if (view->Lookup(alias(0)) != 0) return "an unmapped alias of direct memory kept its import";
+			if (imported() != bytes + Bytes) return "an unmap of one alias freed the import the other aliases read through";
+			if (!all_read(1) || !all_read(2)) return "an alias lost its guest memory when another alias of it was unmapped";
+			if (!map(Aliases - 1)) return "could not map an alias of direct memory after an unmap";
+			for (uint64_t slice = 0; slice < Slices; slice++) {
+				if (!renderer.MapMemory(alias(Aliases - 1) + slice * Slice, Slice)) return "a slice of an alias of direct memory was not admitted";
+			}
+			renderer.PrepareBda(false, false);
+			if (view->Lookup(alias(Aliases - 1)) == 0 || view->Lookup(alias(Aliases - 1)) == view->Lookup(alias(1))) {
+				return "an alias mapped after an unmap of its host pages reused an import that held the unmapped pages";
+			}
+			if (!all_read(Aliases - 1)) return "an alias mapped after an unmap does not read its guest memory";
+			for (uint64_t index = 1; index < Aliases; index++) renderer.UnmapMemory(alias(index), Bytes);
+			settle();
+			if (imported() != bytes || view->Totals().imports != before.imports) return "an unmap of every alias left an import of their host pages";
+			return nullptr;
+		};
+		const auto* failure = check();
+		for (uint64_t index = 0; index < Aliases; index++) renderer.UnmapMemory(alias(index), Bytes);
+		Finish(scheduler);
+		return failure;
+	};
+	const auto* failure   = verify();
+	int         unmapped  = 0;
+	for (uint64_t index = 0; index < Aliases; index++) {
+		if (mapped[index] != 0 && sceKernelMunmap(alias(index), mapped[index] * Slice) != 0) unmapped = -1;
+	}
+	int released = 0;
+	for (const auto block: blocks) released |= sceKernelReleaseDirectMemory(block, Slice);
+	if (failure == nullptr && (unmapped != 0 || released != 0)) return "could not release the aliases of direct memory";
+	if (failure == nullptr && g_unchecked.empty()) std::printf("%s: aliased Windows imports passed\n", Name);
+	return failure;
+#endif
+}
+
+void SetHeapBudgetCap(const char* mib) {
+#ifdef _WIN32
+	_putenv_s("KYTY_HOST_IMPORT_BUDGET_MB", mib == nullptr ? "" : mib);
+#else
+	if (mib == nullptr) {
+		unsetenv("KYTY_HOST_IMPORT_BUDGET_MB");
+	} else {
+		setenv("KYTY_HOST_IMPORT_BUDGET_MB", mib, 1);
+	}
+#endif
+}
+
+const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Bytes = 4 * GuestHostView::PageSize;
+	{
+		RenderContext    renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) {
+			g_unchecked = "the device does not import host memory";
+			return nullptr;
+		}
+		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer.PrepareBda(false, false);
+		const bool imported = view->Lookup(address) != 0 && view->Totals().refused == 0;
+		renderer.UnmapMemory(address, Bytes);
+		Finish(scheduler);
+		if (!imported) return "an import that fits the budget of its memory heap was refused";
+	}
+	SetHeapBudgetCap("1");
+	RenderContext renderer(graphics);
+	SetHeapBudgetCap(nullptr);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache  = renderer.GetBufferCache();
+	auto&       mirror = *cache.GetGuestMirror();
+	const auto* view   = cache.GetGuestHostView();
+	if (view == nullptr || !view->Enabled()) return "the device stopped importing host memory under a lower heap budget";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t i = 0; i < Bytes / sizeof(uint32_t); ++i) guest[i] = Pattern(i);
+	const auto before = view->Totals();
+	const auto check  = [&]() -> const char* {
+		if (!renderer.MapMemory(address, Bytes)) return "could not admit the heap budget fixture";
+		renderer.PrepareBda(false, false);
+		const auto after = view->Totals();
+		if (view->Lookup(address) != 0 || after.bytes != before.bytes) return "an import that passes the budget of its memory heap was made";
+		if (after.refused == before.refused) return "an import that passes the budget of its memory heap was not refused";
+		renderer.PrepareBda(false, true);
+		if (!mirror.Requested(address, Bytes)) return "a range refused for the heap budget was not requested in the mirror";
+		Finish(scheduler);
+		if (!Bound(mirror, address, Bytes)) return "a range refused for the heap budget was not bound in the mirror";
+		AddressReader reader(graphics, scheduler, 16);
+		for (const uint64_t at: {uint64_t {0}, Bytes / 2, Bytes - 16}) {
+			reader.Record(scheduler, mirror.DeviceAddress() + mirror.Offset(address + at), 16);
+			Finish(scheduler);
+			if (!ReadsPattern(reader.Words(16), at / sizeof(uint32_t))) {
+				return "the GPU does not read a range refused for the heap budget through the mirror";
+			}
+		}
+		return nullptr;
+	};
+	const auto* failure = check();
+	renderer.UnmapMemory(address, Bytes);
+	Finish(scheduler);
+	return failure;
+}
+
+uint64_t MapGuestFixture() {
+	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
+	void*              guest   = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) return 0;
+	return Fixture;
+}
+}
+
+extern "C" int RunKytyHeapBudgetTest() {
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	auto&                           graphics = gpu.graphics;
+	if (const auto* unavailable = gpu.Initialize(false, true, true)) {
+		std::printf("%s: skipped, %s\n", Name, unavailable);
+		return 77;
+	}
+	if (!graphics.memory_budget_ext_enabled) {
+		std::printf("%s: skipped, the device reports no memory budget\n", Name);
+		return 77;
+	}
+	if (!graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
+		return 1;
+	}
+	const auto address = MapGuestFixture();
+	if (address == 0) {
+		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
+		return 1;
+	}
+	const auto* failure = CheckHeapBudget(graphics, address);
+	if (sceKernelMunmap(address, GuestBytes) != 0) {
+		std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
+		return 1;
+	}
+	if (failure != nullptr) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+		return 1;
+	}
+	if (!g_unchecked.empty()) {
+		std::printf("%s: skipped, %s\n", Name, g_unchecked.c_str());
+		return 77;
+	}
+	std::printf("%s: heap budget ok\n", Name);
+	return 0;
 }
 
 extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
@@ -2479,6 +2730,7 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckAliasedImports(graphics);
 #ifdef _WIN32
 	if (failure == nullptr && g_skipped.empty() && (segmented || mode == "observe")) {
 		failure = CheckWindowsSparseDirectImport(graphics, segmented);

@@ -508,6 +508,13 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_HOST_IMPORT_DMA_BUF=1"
                 PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: sparse import ok" FAIL_REGULAR_EXPRESSION "FAILED")
     endif()
+    add_test_executable(kyty_shim_guest_host_heap_budget_tests ${CMAKE_CURRENT_SOURCE_DIR}/GuestHostHeapBudgetMain.cpp)
+    configure_host_test_executable(kyty_shim_guest_host_heap_budget_tests)
+    target_link_libraries(kyty_shim_guest_host_heap_budget_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_guest_host_heap_budget COMMAND kyty_shim_guest_host_heap_budget_tests)
+    set_tests_properties(kyty_shim_guest_host_heap_budget PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: heap budget ok" FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_mirror_windows_checked COMMAND kyty_shim_mirror_windows_tests)
     set_tests_properties(kyty_shim_mirror_windows_checked PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_MIRROR_CHECK=1"
