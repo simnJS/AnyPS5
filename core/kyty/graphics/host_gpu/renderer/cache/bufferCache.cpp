@@ -1033,15 +1033,22 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	std::vector<ReadbackPublication::Ticket> joined_publications;
 	const auto request_start = m_trace_writers ? SteadyNs() : 0;
 	auto trace = m_trace_writers ? std::make_shared<ReadbackTrace>(vaddr, size, command_processor, guest_fault, is_write) : nullptr;
+	uint64_t cp_forward_limit = 0;
 	if (command_processor) {
-		const auto started = SteadyNs();
-		const auto skipped = gpu.WaitForOrderedOperations(
-		    Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE));
+		const auto faulting_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto faulting_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+		const auto started        = SteadyNs();
+		const auto skipped        = gpu.WaitForOrderedOperations(faulting_begin, faulting_end);
 		auto& stats = g_readback_stats;
 		if (trace) trace->ordered = SteadyNs() - started;
 		stats.cp_ordered.fetch_add(1, std::memory_order_relaxed);
 		stats.cp_ordered_ns.fetch_add(static_cast<uint64_t>(SteadyNs() - started), std::memory_order_relaxed);
 		stats.cp_not_waited.fetch_add(skipped, std::memory_order_relaxed);
+		if (guest_fault && !is_write) {
+			const auto cap =
+			    UINT64_MAX - faulting_end < ReadAheadLimit ? UINT64_MAX : faulting_end + ReadAheadLimit;
+			cp_forward_limit = gpu.UnorderedForwardLimit(faulting_end, cap);
+		}
 	}
 	const bool page_fault  = guest_fault && size == 1;
 	const bool single_page = guest_fault && !command_processor && size != 0 &&
@@ -1087,7 +1094,9 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			if (trace) trace->path = "feedback";
 			return;
 		}
-		read_size    = guest_fault && !command_processor ? ReadAheadSize(vaddr, size) : size;
+		read_size = !guest_fault ? size
+		                         : command_processor ? (is_write ? size : ReadAheadCpSize(vaddr, size, cp_forward_limit))
+		                                             : ReadAheadSize(vaddr, size);
 		pages_begin  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		pages_end    = Common::AlignUp(vaddr + read_size, TRACKER_PAGE_SIZE);
 		bool joined_clean = false;
@@ -1894,6 +1903,64 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 		}
 		cursor += TRACKER_PAGE_SIZE;
 		end = cursor;
+	}
+	return end > faulting_end ? end - vaddr : size;
+}
+
+uint64_t BufferCache::ReadAheadCpSize(uint64_t vaddr, uint64_t size, uint64_t forward_limit) const {
+	static constexpr uint64_t MaxReadAhead = ReadAheadLimit;
+	if (size == 0 || !m_guest_mirror) {
+		return size;
+	}
+	const auto faulting_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto faulting_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	const auto mirror_end     = m_guest_mirror->Base() + m_guest_mirror->GuestSpan();
+	const auto cap            = UINT64_MAX - faulting_end < MaxReadAhead ? UINT64_MAX : faulting_end + MaxReadAhead;
+	const auto limit          = std::min({mirror_end, cap, Common::AlignDown(forward_limit, TRACKER_PAGE_SIZE)});
+	if (limit <= faulting_end) {
+		return size;
+	}
+	const auto latest_write = [&](uint64_t begin, uint64_t end) {
+		uint64_t latest = 0;
+		m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
+			latest = std::max(latest, m_write_ticks.Latest(first, last));
+			for (const auto& [pending, bytes]: m_pending_writes) {
+				if (pending < last && first < pending + bytes) {
+					latest = UINT64_MAX;
+				}
+			}
+		});
+		return latest;
+	};
+	auto end = faulting_end;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		const auto fault_tick = latest_write(faulting_begin, faulting_end);
+		const auto needed     = std::max(fault_tick, m_device_address_tick);
+		const auto submitted  = m_scheduler.SubmittedTick();
+		if (m_device_address_pending || fault_tick == 0 || needed > submitted) {
+			return size;
+		}
+		const auto completed = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+		auto       cursor    = faulting_end;
+		while (cursor + TRACKER_PAGE_SIZE <= limit &&
+		       !m_texture_cache.IsRegionGpuModified(cursor, TRACKER_PAGE_SIZE) &&
+		       m_gpu_modified_ranges.Intersects(cursor, TRACKER_PAGE_SIZE) &&
+		       InFlightReadbackTick(cursor, cursor + TRACKER_PAGE_SIZE) == 0) {
+			const auto tick = latest_write(cursor, cursor + TRACKER_PAGE_SIZE);
+			if (tick == 0 || tick > submitted || (tick > needed && tick > completed)) {
+				break;
+			}
+			cursor += TRACKER_PAGE_SIZE;
+			end = cursor;
+		}
+	}
+	if (end > faulting_end && m_scheduler.HasPendingGuestOperations(faulting_end, end - faulting_end)) {
+		auto safe_end = faulting_end;
+		while (safe_end < end && !m_scheduler.HasPendingGuestOperations(safe_end, TRACKER_PAGE_SIZE)) {
+			safe_end += TRACKER_PAGE_SIZE;
+		}
+		end = safe_end;
 	}
 	return end > faulting_end ? end - vaddr : size;
 }

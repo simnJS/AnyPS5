@@ -517,6 +517,96 @@ void TestRemapAndPartialPageOverlap(RenderContext& renderer, uint64_t base_addr)
 	Require(ReadGuestU32(result_addr) == 0xBBBB2222u, "remapped range returned stale IB bytes");
 }
 
+void TestCommandProcessorFaultCoalescesForwardPagesUntilPendingWrite(RenderContext& renderer, uint64_t base_addr) {
+	auto&      gpu         = renderer.GetGpu();
+	auto&      buffers     = renderer.GetBufferCache();
+	const auto ib_src      = base_addr + 0x0b00;
+	const auto result_addr = base_addr + 0x0b80;
+	const auto probe_lbl   = base_addr + 0x0bc0;
+	const auto p0          = base_addr + 0x80000;
+	const auto p1          = p0 + PageSize;
+	const auto p2          = p0 + 2u * PageSize;
+	const auto p3          = p0 + 3u * PageSize;
+
+	WriteGuestU32(result_addr, 0u);
+	WriteGuestU64(probe_lbl, 0ull);
+	for (const auto page: {p0, p1, p2, p3}) {
+		WriteGuestU32(page, 0u);
+	}
+
+	std::vector<uint32_t> ib_words;
+	AppendWriteData32(ib_words, result_addr, 0xC0A1E5C0u);
+	const auto bytes = static_cast<uint32_t>(ib_words.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(ib_src), ib_words.data(), bytes);
+
+	gpu.SendCommandSync([&] {
+		(void)buffers.ObtainRange(p0, 4u * PageSize, true);
+	});
+	std::vector<uint32_t> prep;
+	AppendDmaCopy(prep, p0, ib_src, bytes);
+	AppendDmaFill(prep, p1, 0x11223344u, 64u);
+	AppendDmaFill(prep, p2, 0x55667788u, 64u);
+	AppendDmaFill(prep, p3, 0xDDEEFF00u, 64u);
+	gpu.Submit(prep);
+	gpu.WaitForIdle();
+	gpu.SendCommandSync([&] { renderer.GetCommandScheduler().Finish(); });
+	for (const auto page: {p0, p1, p2, p3}) {
+		Require(buffers.IsRegionGpuModified(page, PageSize), "staged forward page is not GPU-modified");
+	}
+
+	std::binary_semaphore entered {0};
+	std::atomic<bool>     gate_open {false};
+	std::atomic<bool>     gate_exited {false};
+
+	ScopeExit cleanup {[&] {
+		WriteGuestU64(probe_lbl, 1ull);
+		gate_open.store(true, std::memory_order_release);
+		gpu.WaitForIdle();
+	}};
+
+	gpu.SendCommand([&] {
+		entered.release();
+		while (!gate_open.load(std::memory_order_acquire)) {
+			RunUrgentCommandsWhileWaiting();
+			std::this_thread::yield();
+		}
+		gate_exited.store(true, std::memory_order_release);
+	});
+	Require(entered.try_acquire_for(std::chrono::seconds(5)), "coalesce executor did not enter gate");
+
+	std::vector<uint32_t> cmd;
+	AppendDmaFill(cmd, p2, 0x99AABBCCu, 64u);
+	AppendIndirectBuffer(cmd, p0, static_cast<uint32_t>(ib_words.size()));
+	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
+	gpu.Submit(cmd);
+
+	const bool reached_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 1500);
+	const bool gate_still_held     = !gate_exited.load(std::memory_order_acquire);
+	Require(reached_while_gated && gate_still_held,
+	        "CP fault stalled or gate did not hold before verifying forward coalescing");
+	gpu.SendUrgentCommandSync([] {}, false);
+
+	const bool p0_dirty = buffers.IsRegionGpuModified(p0, PageSize);
+	const bool p1_dirty = buffers.IsRegionGpuModified(p1, PageSize);
+	const bool p2_dirty = buffers.IsRegionGpuModified(p2, PageSize);
+	const bool p3_dirty = buffers.IsRegionGpuModified(p3, PageSize);
+	Require(!p0_dirty, "faulting page p0 remained GPU-dirty after CP readback");
+	Require(!p1_dirty, "adjacent submitted page p1 was not coalesced by CP read-ahead");
+	Require(p2_dirty, "pending-write page p2 was unexpectedly read ahead across UnorderedForwardLimit");
+	Require(p3_dirty, "page p3 beyond pending-write limit was unexpectedly read ahead");
+	Require(ReadGuestU32(p1) == 0x11223344u, "coalesced page p1 did not publish exact GPU data");
+
+	gate_open.store(true, std::memory_order_release);
+	WriteGuestU64(probe_lbl, 1ull);
+	gpu.WaitForIdle();
+
+	Require(ReadGuestU32(result_addr) == 0xC0A1E5C0u, "coalesced IB execution result mismatch");
+	buffers.ReadMemory(p2, 64u, false, false);
+	buffers.ReadMemory(p3, 64u, false, false);
+	Require(ReadGuestU32(p2) == 0x99AABBCCu, "pending-write page p2 did not retain newer DMA fill");
+	Require(ReadGuestU32(p3) == 0xDDEEFF00u, "trailing page p3 data mismatch");
+}
+
 void PrintStats(const char* name, std::vector<double> samples, int ok, int extra_a, int extra_b) {
 	double total = 0.0;
 	for (double v : samples) {
@@ -754,6 +844,7 @@ void RunRegressionTests(GraphicContext& graphics) {
 	TestCrossPageBoundaryRead(renderer, base_addr);
 	TestCrossQueueOverlappingProducerSynchronizes(renderer, base_addr);
 	TestRemapAndPartialPageOverlap(renderer, base_addr);
+	TestCommandProcessorFaultCoalescesForwardPagesUntilPendingWrite(renderer, base_addr);
 }
 
 }

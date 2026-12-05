@@ -42,6 +42,7 @@ public:
 	[[nodiscard]] bool PostReadbackCommand(Common::UniqueFunction<void>&& command);
 	void PostUrgentCommand(Common::UniqueFunction<void>&& command, bool drain_copies);
 	uint64_t WaitForOrderedOperations(uint64_t begin, uint64_t end);
+	[[nodiscard]] uint64_t UnorderedForwardLimit(uint64_t begin, uint64_t limit);
 	void NoteOrderedSequence(uint64_t sequence) noexcept { m_cp_ordered = std::max(m_cp_ordered, sequence); }
 
 	void Submit(std::span<const uint32_t> commands);

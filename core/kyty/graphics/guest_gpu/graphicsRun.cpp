@@ -355,6 +355,29 @@ uint64_t GuestGpu::WaitForOrderedOperations(uint64_t begin, uint64_t end) {
 	return m_emitted - std::max(needed, m_executed.Load());
 }
 
+uint64_t GuestGpu::UnorderedForwardLimit(uint64_t begin, uint64_t limit) {
+	EXIT_IF(!g_cp_thread);
+	if (limit <= begin) {
+		return begin;
+	}
+	ForgetPublishedWrites();
+	for (size_t i = 0; i < m_pending_count; i++) {
+		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
+		if (write.size == 0 || IsPublished(write)) {
+			continue;
+		}
+		const auto write_end = UINT64_MAX - write.address < write.size ? UINT64_MAX : write.address + write.size;
+		if (write.address < limit && begin < write_end) {
+			const auto stop = Common::AlignDown(write.address, TRACKER_PAGE_SIZE);
+			if (stop <= begin) {
+				return begin;
+			}
+			limit = std::min(limit, stop);
+		}
+	}
+	return limit;
+}
+
 void GuestGpu::PostUrgentCommandSync(Common::UniqueFunction<void>&& command, bool drain_copies) {
 	std::binary_semaphore done {0};
 	PostUrgentCommand([operation = std::move(command), &done]() mutable {

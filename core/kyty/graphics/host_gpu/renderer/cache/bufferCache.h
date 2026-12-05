@@ -410,6 +410,7 @@ private:
 	                                  const InFlightReadback* reserve_inflight = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
+	[[nodiscard]] uint64_t ReadAheadCpSize(uint64_t vaddr, uint64_t size, uint64_t forward_limit) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;

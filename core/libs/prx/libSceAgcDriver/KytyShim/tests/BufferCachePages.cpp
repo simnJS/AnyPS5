@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <span>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -76,6 +77,10 @@ struct BufferCacheTestAccess {
 		std::lock_guard readback_lock(cache.m_readback_state_mutex);
 		const BufferCache::ReadbackQueueRead::Follower follower {.page = page};
 		cache.CompleteFollowerPages(std::span(&follower, 1));
+	}
+
+	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
+		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
 	}
 };
 
@@ -564,6 +569,65 @@ const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& 
 	return nullptr;
 }
 
+const char* CheckCpReadAheadStopsAtLimitCleanAndUnsubmitted(CommandScheduler& scheduler, BufferCache& buffers,
+                                                             uint64_t base) {
+	const auto p0 = base;
+	const auto p1 = base + Page;
+	const auto p2 = base + 2 * Page;
+	const auto p3 = base + 3 * Page;
+	const auto p4 = base + 4 * Page;
+	const auto far_limit = base + 6 * Page;
+	const auto submit_and_wait = [&] {
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Finish();
+		while (scheduler.SubmittedTick() < tick) {
+			std::this_thread::yield();
+		}
+	};
+	const auto finish = [&](const char* failure) -> const char* {
+		for (const auto page: {p0, p1, p2, p4}) {
+			BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, Page, page, page + Page);
+		}
+		if (failure != nullptr) {
+			return failure;
+		}
+		if (buffers.IsRegionGpuModified(base, 5 * Page)) {
+			return "CP read-ahead test left GPU-dirty pages behind";
+		}
+		return nullptr;
+	};
+	for (const auto page: {p0, p1, p2, p4}) {
+		(void)buffers.ObtainRange(page, 64, true);
+	}
+	buffers.CommitWriteTicks();
+	submit_and_wait();
+	if (BufferCacheTestAccess::ReadAheadCp(buffers, p0 + 16, 1, far_limit) != p3 - (p0 + 16)) {
+		return finish("CP read-ahead did not coalesce contiguous submitted pages or crossed a clean page");
+	}
+	if (BufferCacheTestAccess::ReadAheadCp(buffers, p0 + 16, 1, p2) != p2 - (p0 + 16) ||
+	    BufferCacheTestAccess::ReadAheadCp(buffers, p0 + 16, 1, p1) != 1u) {
+		return finish("CP read-ahead exceeded forward_limit");
+	}
+	(void)buffers.ObtainRange(p2, 64, true);
+	buffers.CommitWriteTicks();
+	if (BufferCacheTestAccess::ReadAheadCp(buffers, p0 + 16, 1, far_limit) != p2 - (p0 + 16)) {
+		return finish("CP read-ahead crossed into an unsubmitted page");
+	}
+	if (BufferCacheTestAccess::ReadAheadCp(buffers, p2 + 16, 1, far_limit) != 1u) {
+		return finish("CP read-ahead expanded from an unsubmitted faulting page");
+	}
+	submit_and_wait();
+	scheduler.DeferPriorityOperation([] {}, p1, Page);
+	const auto capped = BufferCacheTestAccess::ReadAheadCp(buffers, p0 + 16, 1, far_limit);
+	const auto priority_tick = scheduler.CurrentTick();
+	submit_and_wait();
+	scheduler.WaitPriorityOperations(priority_tick);
+	if (capped != 1u) {
+		return finish("CP read-ahead crossed into a page with a pending guest operation");
+	}
+	return finish(nullptr);
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -622,6 +686,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckCpReadAheadStopsAtLimitCleanAndUnsubmitted(scheduler, buffers, BlockAt(address, 1) + 8 * Page));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
