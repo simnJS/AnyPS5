@@ -338,7 +338,7 @@ public:
                         compared = slot.comparedWhenShared;
                         physical.erase(found);
                     }
-                    const auto placed = views.emplace(base + at, View{nullptr, protection, {}, 0, compared, 0, owned, offset + done + at, 0, 0, true}).first;
+                    const auto placed = placeView(base + at, View{nullptr, protection, {}, 0, compared, 0, owned, offset + done + at, 0, 0, true});
                     placed->second.born = ++viewSerial;
                     publishView(placed->first, placed->second);
                 }
@@ -360,7 +360,7 @@ public:
                 mapShared(base, section, offset + done, protection, viewProtection, viewBytes);
                 slot->stored = true;
                 shared->aliases.push_back(base);
-                const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
+                const auto created = placeView(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)});
                 created->second.born = ++viewSerial;
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
                 publishView(created->first, created->second);
@@ -391,7 +391,7 @@ public:
                 slot->stored = true;
                 shared->aliases.push_back(base + at);
                 invalidate(*shared);
-                const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
+                const auto created = placeView(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)});
                 created->second.born = ++viewSerial;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
                 publishView(created->first, created->second);
@@ -422,7 +422,7 @@ public:
         const SiteLock lock(mutex, MappingLockCaller::Pin);
         releaseTraps(address, address + bytes);
         disown(address, address + bytes);
-        ownedPins.emplace(address, address + bytes);
+        addOwnedRange(ownedPins, address, address + bytes);
         track.Hold(address, address + bytes);
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             if (it->second.resident) {
@@ -584,33 +584,32 @@ public:
         if (store) settleTraps(address, bytes);
         const bool ranged = rangedHostWrites();
         const SiteLock lock(mutex, LockSite::Other, ranged ? address : 0, ranged ? address + bytes : UINTPTR_MAX, MappingLockCaller::BeginHostWrite);
-        const auto first = views.lower_bound(address & ~(pageBytes - 1));
         const auto end = address + bytes;
         if (store && anyTrapped(address, end)) return false;
-        for (auto it = first; it != views.end() && it->first < end; ++it) {
-            if (!writable(it->second.protection)) return false;
-        }
+        if (!visitViews(address, end, [](const auto& entry) { return writable(entry.second.protection); })) return false;
         disown(address, end);
         forgetZero(address, end);
-        ownedHostAccess.emplace(address, end);
-        if (store) ownedHostStores.emplace(address, end);
+        addOwnedRange(ownedHostAccess, address, end);
+        if (store) addOwnedRange(ownedHostStores, address, end);
         track.Hold(address, end);
         if (!store) track.Import(address, end);
-        for (auto it = first; it != views.end() && it->first < end; ++it) {
-            auto& view = it->second;
+        visitViews(address, end, [&](auto& entry) {
+            const auto base = entry.first;
+            auto& view = entry.second;
             if (store) ++view.hostWrites;
             else ++view.hostImports;
-            const auto written = subpagesOf(it->first, address, end);
-            if (store) invalidate(it->first, view, written);
+            const auto written = subpagesOf(base, address, end);
+            if (store) invalidate(base, view, written);
             else if (view.resident) {
-                forgetClean(it->first, it->first + pageBytes);
-                markImported(it->first);
+                forgetClean(base, base + pageBytes);
+                markImported(base);
             }
             const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
-            if (opened == 0) continue;
-            protectView(it->first, view, opened, view.protection, "open shared memory to a host write");
+            if (opened == 0) return true;
+            protectView(base, view, opened, view.protection, "open shared memory to a host write");
             view.armed &= static_cast<std::uint8_t>(~opened);
-        }
+            return true;
+        });
         if (token != nullptr) *token = (viewSerial + 1) << 1;
         return true;
     }
@@ -623,14 +622,17 @@ public:
         eraseOwnedRange(ownedHostAccess, address, end);
         if (store) eraseOwnedRange(ownedHostStores, address, end);
         track.Release(address, end);
-        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
-            if (it->second.born <= serial) {
-                if (store) --it->second.hostWrites;
-                else --it->second.hostImports;
+        visitViews(address, end, [&](auto& entry) {
+            const auto base = entry.first;
+            auto& view = entry.second;
+            if (view.born <= serial) {
+                if (store) --view.hostWrites;
+                else --view.hostImports;
             }
-            if (store) invalidate(it->first, it->second, subpagesOf(it->first, address, end));
-            else if (it->second.resident) forgetClean(it->first, it->first + pageBytes);
-        }
+            if (store) invalidate(base, view, subpagesOf(base, address, end));
+            else if (view.resident) forgetClean(base, base + pageBytes);
+            return true;
+        });
     }
 
     static std::vector<bool> TouchedPages(std::uintptr_t start, std::size_t pages, void* const* written, std::size_t count) {
@@ -1198,7 +1200,7 @@ private:
     }
 
 private:
-    using OwnedRanges = std::multimap<std::uintptr_t, std::uintptr_t>;
+    using OwnedRanges = std::vector<std::pair<std::uintptr_t, std::uintptr_t>>;
 
     class Lock {
     public:
@@ -1236,9 +1238,12 @@ private:
         return false;
     }
 
+    static void addOwnedRange(OwnedRanges& ranges, std::uintptr_t first, std::uintptr_t end) {
+        ranges.emplace(std::upper_bound(ranges.begin(), ranges.end(), first, [](std::uintptr_t key, const auto& range) { return key < range.first; }), first, end);
+    }
+
     static void eraseOwnedRange(OwnedRanges& ranges, std::uintptr_t first, std::uintptr_t end) {
-        const auto [begin, stop] = ranges.equal_range(first);
-        for (auto it = begin; it != stop; ++it) {
+        for (auto it = std::lower_bound(ranges.begin(), ranges.end(), first, [](const auto& range, std::uintptr_t key) { return range.first < key; }); it != ranges.end() && it->first == first; ++it) {
             if (it->second == end) {
                 ranges.erase(it);
                 return;
@@ -2645,7 +2650,7 @@ private:
                 }
             }
             retireView(page);
-            views.erase(found);
+            eraseView(found);
         }
         if (indexed) residentIndex.erase(entry);
         forget(freshRanges, start, stop);
@@ -2972,7 +2977,7 @@ private:
                     if (found->second.trapped != 0) trappedViews.fetch_sub(1, std::memory_order_release);
                     if (found->second.page != nullptr) std::erase(found->second.page->aliases, found->first);
                     retireView(found->first);
-                    found = views.erase(found);
+                    found = eraseView(found);
                 }
                 forget(freshRanges, cursor, allocationEnd);
             } else if (memory.Type == MEM_PRIVATE) {
@@ -3071,6 +3076,84 @@ private:
         }
         return position != views.end() && position->first == base ? position : views.end();
     }
+
+    static constexpr std::size_t viewIndexLeafPages = 4096;
+    static constexpr std::uintptr_t viewIndexEnd = std::uintptr_t{1} << 47;
+    static constexpr std::size_t viewIndexRunPages = 16;
+    struct ViewIndexLeaf {
+        std::array<Views::value_type*, viewIndexLeafPages> slots{};
+        std::size_t used = 0;
+    };
+    std::vector<std::pair<std::uintptr_t, std::unique_ptr<ViewIndexLeaf>>> viewIndex;
+    std::unique_ptr<ViewIndexLeaf> spareViewLeaf;
+    std::size_t unindexedViews = 0;
+
+    static bool indexable(std::uintptr_t base) {
+        return base % pageBytes == 0 && base < viewIndexEnd;
+    }
+
+    auto viewLeafBound(std::uintptr_t base) {
+        return std::lower_bound(viewIndex.begin(), viewIndex.end(), base / pageBytes / viewIndexLeafPages, [](const auto& entry, std::uintptr_t wanted) { return entry.first < wanted; });
+    }
+
+    auto viewLeafAt(std::uintptr_t base) {
+        const auto leaf = viewLeafBound(base);
+        return leaf != viewIndex.end() && leaf->first == base / pageBytes / viewIndexLeafPages ? leaf : viewIndex.end();
+    }
+
+    Views::value_type* indexedView(std::uintptr_t base) {
+        const auto leaf = viewLeafAt(base);
+        return leaf == viewIndex.end() ? nullptr : leaf->second->slots[base / pageBytes % viewIndexLeafPages];
+    }
+
+    Views::iterator placeView(std::uintptr_t base, View view) {
+        ViewIndexLeaf* leaf = nullptr;
+        if (indexable(base)) {
+            const auto number = base / pageBytes / viewIndexLeafPages;
+            auto at = viewLeafBound(base);
+            if (at == viewIndex.end() || at->first != number) at = viewIndex.emplace(at, number, spareViewLeaf ? std::move(spareViewLeaf) : std::make_unique<ViewIndexLeaf>());
+            leaf = at->second.get();
+        }
+        const auto [placed, inserted] = views.emplace(base, std::move(view));
+        if (inserted) {
+            if (leaf == nullptr) {
+                ++unindexedViews;
+            } else {
+                leaf->slots[base / pageBytes % viewIndexLeafPages] = &*placed;
+                ++leaf->used;
+            }
+        }
+        return placed;
+    }
+
+    Views::iterator eraseView(Views::iterator found) {
+        if (!indexable(found->first)) {
+            --unindexedViews;
+        } else if (const auto leaf = viewLeafAt(found->first); leaf != viewIndex.end()) {
+            leaf->second->slots[found->first / pageBytes % viewIndexLeafPages] = nullptr;
+            if (--leaf->second->used == 0) {
+                spareViewLeaf = std::move(leaf->second);
+                viewIndex.erase(leaf);
+            }
+        }
+        return views.erase(found);
+    }
+
+    template <class TVisit>
+    bool visitViews(std::uintptr_t address, std::uintptr_t end, TVisit visit) {
+        const auto first = address & ~(pageBytes - 1);
+        if (unindexedViews == 0 && first < end && end <= viewIndexEnd && end - first <= viewIndexRunPages * pageBytes) {
+            for (auto base = first; base < end; base += pageBytes) {
+                if (auto* entry = indexedView(base); entry != nullptr && !visit(*entry)) return false;
+            }
+            return true;
+        }
+        for (auto it = views.lower_bound(first); it != views.end() && it->first < end; ++it) {
+            if (!visit(*it)) return false;
+        }
+        return true;
+    }
+
     std::map<std::pair<std::uintptr_t, std::uint64_t>, std::shared_ptr<Physical>> physical;
     std::map<std::uintptr_t, Run> residentRuns;
     std::map<std::pair<std::uintptr_t, std::uint64_t>, std::map<std::uintptr_t, Run>::iterator> residentIndex;

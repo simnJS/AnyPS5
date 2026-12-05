@@ -3449,6 +3449,76 @@ static void CheckSharedWritesDuringHostWrite() {
 #endif
 }
 
+static void CheckHostWritesFollowRemappedViews() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t small = 0x1000;
+    constexpr std::size_t pages = 20;
+    constexpr std::size_t bytes = page * pages;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &phys) == 0);
+    void* first = nullptr;
+    void* second = nullptr;
+    Require(sceKernelMapDirectMemory(&first, bytes, 3, 0, phys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&second, bytes, 3, 0, phys, 0) == 0);
+    const auto collect = [](void* address, std::size_t length) {
+        std::array<void*, 128> found{};
+        std::size_t count = found.size();
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(address), length, found.data(), &count, true));
+        std::vector<std::size_t> offsets;
+        for (std::size_t i = 0; i < count; ++i) offsets.push_back(reinterpret_cast<std::uintptr_t>(found[i]) - reinterpret_cast<std::uintptr_t>(address));
+        return offsets;
+    };
+    const auto hostWrite = [](void* address, std::size_t offset, std::size_t length, unsigned char value) {
+        auto* target = static_cast<unsigned char*>(address) + offset;
+        Require(GuestArena::GuestArenaBeginHostWrite_nid_postfix(target, length));
+        std::memset(target, value, length);
+        GuestArena::GuestArenaEndHostWrite_nid_postfix(target, length);
+    };
+    const auto settle = [&](void* left, void* right) {
+        collect(left, bytes);
+        collect(right, bytes);
+        Require(collect(left, bytes).empty() && collect(right, bytes).empty());
+    };
+    settle(first, second);
+    hostWrite(first, page * 3 + small + 8, 16, 1);
+    Require(collect(second, bytes) == std::vector<std::size_t>{page * 3 + small});
+    Require(static_cast<unsigned char*>(second)[page * 3 + small + 8] == 1);
+    settle(first, second);
+    hostWrite(first, small, bytes - small * 2, 2);
+    std::vector<std::size_t> spanned;
+    for (auto offset = small; offset < bytes - small; offset += small) spanned.push_back(offset);
+    Require(collect(second, bytes) == spanned);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), bytes) == 0);
+    void* again = second;
+    Require(sceKernelMapDirectMemory(&again, bytes, 3, 0x10, phys, 0) == 0 && again == second);
+    settle(first, again);
+    hostWrite(again, page * 7 + small * 2, 8, 3);
+    Require(collect(first, bytes) == std::vector<std::size_t>{page * 7 + small * 2});
+    Require(static_cast<unsigned char*>(first)[page * 7 + small * 2] == 3);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(again), bytes) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), bytes) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, bytes) == 0);
+
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * 2, 0, 0) == 0);
+    void* flexible = reserved;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0);
+    void* shared = static_cast<unsigned char*>(reserved) + page;
+    Require(sceKernelMapDirectMemory(&shared, page, 3, 0x10, phys, 0) == 0);
+    void* alias = nullptr;
+    Require(sceKernelMapDirectMemory(&alias, page, 3, 0, phys, 0) == 0);
+    settle(shared, alias);
+    hostWrite(reserved, page - small, small * 2, 4);
+    Require(collect(alias, page) == std::vector<std::size_t>{0});
+    Require(static_cast<unsigned char*>(alias)[small - 1] == 4);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(alias), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reserved), page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+#endif
+}
+
 static void CheckFailedCollectKeepsWrites() {
 #if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
@@ -5165,6 +5235,7 @@ int main(int argc, char** argv) {
     CheckSharedWriteTracking();
     CheckSharedWritePages();
     CheckSharedWritesDuringHostWrite();
+    CheckHostWritesFollowRemappedViews();
     CheckReadsIntoSharedWriteTracking();
     CheckPinnedSharedPages();
     CheckFailedCollectKeepsWrites();
