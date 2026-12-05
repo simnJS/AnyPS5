@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 
+#include <atomic>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -47,8 +48,12 @@ public:
 			const uint32_t opcode = (header >> 8u) & 0xffu;
 			position += length;
 			if (opcode == Pm4::IT_REWIND) {
-				Stop(SubmitScanEnd::Rewind);
-				return;
+				if (body.empty() || (body[0] & 0x80000000u) == 0u) {
+					Stop(SubmitScanEnd::Rewind);
+					return;
+				}
+				std::atomic_thread_fence(std::memory_order_acquire);
+				continue;
 			}
 			if (opcode != Pm4::IT_INDIRECT_BUFFER) {
 				Packet(header, body);
