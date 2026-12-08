@@ -235,6 +235,8 @@ private:
 	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
 	bool WaitForLabelOnCpu(bool write_data = false);
+	bool RewindSkipsLabelDrain(const Pm4Execution& execution, const uint32_t* packet);
+	uint64_t FetchSequence(uint64_t address, uint64_t size, uint64_t sequence);
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;
@@ -304,6 +306,7 @@ private:
 	uint64_t       m_draw_indirect_args_base_addr     = 0;
 	uint64_t       m_dispatch_indirect_args_base_addr = 0;
 	uint64_t       m_fetch_sync_sequence              = 0;
+	uint64_t       m_rewind_fetch_sequence            = 0;
 	uint64_t       m_label_dependency_tick           = 0;
 	uint64_t       m_label_flush_tick                = 0;
 	uint64_t       m_label_write_sequence            = 0;

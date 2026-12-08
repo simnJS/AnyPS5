@@ -47,6 +47,7 @@ constexpr std::uint64_t ClockObserved = Clocks + 8;
 constexpr std::uint64_t ClockFinished = Clocks + 16;
 constexpr std::uint64_t OwnLabel = Labels;
 constexpr std::uint64_t SharedLabel = Labels + 8;
+constexpr std::uint64_t TailLabel = Labels + 12;
 constexpr std::uint32_t Width = 64;
 constexpr std::uint32_t Height = 8;
 constexpr std::uint32_t Lanes = 32;
@@ -301,6 +302,147 @@ std::vector<Stream> labelDmaWrite() {
     return {follower, leader};
 }
 
+void rewind(Words& words) {
+    append(words, 0x59, {0x80000000u});
+}
+
+Words rewindTail(std::uint32_t value) {
+    Words tail;
+    writeData(tail, TailLabel, value);
+    tail.resize(Lanes, 0x80000000u);
+    return tail;
+}
+
+Words rewindDispatchHead(std::uint64_t tail) {
+    Words words;
+    const auto replacement = rewindTail(Published);
+    for (std::size_t word = 0; word < replacement.size(); ++word) {
+        writeData(words, Middle + word * sizeof(std::uint32_t), replacement[word]);
+    }
+    dispatch(words, Input, Scratch, One);
+    releaseClock(words, ClockStart);
+    dispatch(words, Middle, tail, Heavy);
+    releaseValue(words, OwnLabel, 1u);
+    wait(words, OwnLabel, WaitEqual, 1u);
+    rewind(words);
+    return words;
+}
+
+std::vector<Stream> rewindGpuWrittenTail() {
+    Stream stream;
+    stream.words = rewindDispatchHead(Streams + rewindDispatchHead(0).size() * sizeof(std::uint32_t));
+    const auto original = rewindTail(Recycled);
+    stream.words.insert(stream.words.end(), original.begin(), original.end());
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+void writeWords(Words& words, std::uint64_t address, const Words& replacement) {
+    words.push_back(0xc0000000u | (static_cast<std::uint32_t>(replacement.size() + 2) << 16u) | (0x37u << 8u));
+    words.insert(words.end(), {1u << 8u, low(address), high(address)});
+    words.insert(words.end(), replacement.begin(), replacement.end());
+}
+
+Words rewindWritingHead(std::uint64_t tail) {
+    auto words = measuredWork(GraphicsQueue, Scratch).words;
+    releaseValue(words, OwnLabel, 1u);
+    wait(words, OwnLabel, WaitEqual, 1u);
+    Words replacement;
+    writeData(replacement, TailLabel, Published);
+    writeWords(words, tail, replacement);
+    rewind(words);
+    return words;
+}
+
+std::vector<Stream> rewindWrittenTail() {
+    Stream stream;
+    stream.words = rewindWritingHead(Streams + rewindWritingHead(0).size() * sizeof(std::uint32_t));
+    writeData(stream.words, TailLabel, Recycled);
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+std::vector<Stream> rewindWrittenIndirectBody() {
+    constexpr std::uint64_t First = Middle;
+    constexpr std::uint64_t Second = Middle + Lanes * 2u;
+    Words first;
+    writeData(first, SharedLabel, Published);
+    Words original;
+    writeData(original, TailLabel, Recycled);
+    Words replacement;
+    writeData(replacement, TailLabel, Published);
+    Stream stream;
+    for (std::size_t word = 0; word < first.size(); ++word) {
+        writeData(stream.words, First + word * sizeof(std::uint32_t), first[word]);
+    }
+    for (std::size_t word = 0; word < original.size(); ++word) {
+        writeData(stream.words, Second + word * sizeof(std::uint32_t), original[word]);
+    }
+    const auto work = measuredWork(GraphicsQueue, Scratch).words;
+    stream.words.insert(stream.words.end(), work.begin(), work.end());
+    releaseValue(stream.words, OwnLabel, 1u);
+    wait(stream.words, OwnLabel, WaitEqual, 1u);
+    writeWords(stream.words, Second, replacement);
+    rewind(stream.words);
+    append(stream.words, 0x3f, {low(First), high(First), static_cast<std::uint32_t>(first.size())});
+    append(stream.words, 0x3f, {low(Second), high(Second), static_cast<std::uint32_t>(original.size())});
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+void tableCopy(Words& words, std::uint64_t table, std::uint64_t to) {
+    const auto target = sharp(to);
+    append(words, 0x76, {0x20c, static_cast<std::uint32_t>(TableCopyCode >> 8u),
+                         static_cast<std::uint32_t>(TableCopyCode >> 40u)});
+    append(words, 0x76, {0x212, 0u});
+    append(words, 0x76, {0x213, 12u << 1u});
+    append(words, 0x76, {0x207, Lanes, 1u, 1u});
+    append(words, 0x76, {0x240, low(table), high(table)});
+    append(words, 0x76, {0x248, target[0], target[1], target[2], target[3]});
+    append(words, 0x15, {1u, 1u, 1u, 0x41u});
+}
+
+Words rewindPostWaitHead(std::uint64_t tail) {
+    constexpr std::uint64_t Table = SourceTable + sizeof(Sharp);
+    Words words;
+    const auto replacement = rewindTail(Published);
+    for (std::size_t word = 0; word < replacement.size(); ++word) {
+        writeData(words, Middle + word * sizeof(std::uint32_t), replacement[word]);
+    }
+    writeData(words, Table, low(Middle));
+    const auto work = measuredWork(GraphicsQueue, Scratch).words;
+    words.insert(words.end(), work.begin(), work.end());
+    releaseValue(words, OwnLabel, 1u);
+    wait(words, OwnLabel, WaitEqual, 1u);
+    tableCopy(words, Table, tail);
+    rewind(words);
+    return words;
+}
+
+std::vector<Stream> rewindPostWaitDispatch() {
+    Stream stream;
+    stream.words = rewindPostWaitHead(Streams + rewindPostWaitHead(0).size() * sizeof(std::uint32_t));
+    const auto original = rewindTail(Recycled);
+    stream.words.insert(stream.words.end(), original.begin(), original.end());
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {stream};
+}
+
+std::vector<Stream> patchedNextSubmission(bool rewound) {
+    Stream patcher;
+    patcher.words = measuredWork(GraphicsQueue, Scratch).words;
+    releaseValue(patcher.words, OwnLabel, 1u);
+    wait(patcher.words, OwnLabel, WaitEqual, 1u);
+    Words replacement;
+    writeData(replacement, TailLabel, Published);
+    writeWords(patcher.words, Streams + StreamBytes, replacement);
+    if (rewound) rewind(patcher.words);
+    Stream next;
+    writeData(next.words, TailLabel, Recycled);
+    writeData(next.words, OwnLabel + sizeof(std::uint32_t), Recycled);
+    return {patcher, next};
+}
+
 template <typename T, std::size_t Extent>
 void write(std::span<std::byte> memory, std::uint64_t address, std::span<const T, Extent> items) {
     const auto offset = address - GuestBase;
@@ -518,6 +660,13 @@ Verdict dmaVerdict(const Replay& result) {
     return {0, "the wait passed on the value the DMA copy wrote"};
 }
 
+Verdict nextSubmissionVerdict(const Replay& result) {
+    if (result.labels[1] != Recycled || result.labels[0] != 1u) return {1, "the submissions or the label did not finish"};
+    return result.labels[3] == Published
+               ? Verdict{0, "the next submission ran the packets the first one wrote"}
+               : Verdict{1, "the next submission was read before the first one wrote it: label " + hex(result.labels[3])};
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -606,6 +755,56 @@ int main(int argc, char** argv) {
                            ? Verdict{0, "the dispatch read the ordered DMA fill"}
                            : Verdict{1, "the dispatch read the old DMA destination"};
             };
+        } else if (scenario == "rewind_written_tail") {
+            streams = rewindWrittenTail();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the stream or its label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the packets after the rewind were the ones the stream wrote"}
+                           : Verdict{1, "the packets after the rewind were read before the stream wrote them: label " +
+                                            hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_written_indirect_body") {
+            streams = rewindWrittenIndirectBody();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u || result.labels[2] != Published) {
+                    return {1, "the stream, its label or the first indirect buffer did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the second indirect buffer ran the packets the stream wrote"}
+                           : Verdict{1, "the second indirect buffer was read before the stream wrote it: label " +
+                                            hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_gpu_written_tail") {
+            streams = rewindGpuWrittenTail();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the stream or its label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the packets after the rewind were the ones the dispatch wrote"}
+                           : Verdict{1, "the packets after the rewind were read before the dispatch wrote them: label " +
+                                            hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_post_wait_dispatch") {
+            streams = rewindPostWaitDispatch();
+            judge = [](const Replay& result) -> Verdict {
+                if (result.labels[1] != Recycled || result.labels[0] != 1u) {
+                    return {1, "the stream or its label did not finish"};
+                }
+                return result.labels[3] == Published
+                           ? Verdict{0, "the packets after the rewind were the ones the dispatch after the wait wrote"}
+                           : Verdict{1, "the packets after the rewind were read before the dispatch after the wait wrote "
+                                        "them: label " + hex(result.labels[3])};
+            };
+        } else if (scenario == "rewind_patched_next_submission") {
+            streams = patchedNextSubmission(true);
+            judge = nextSubmissionVerdict;
+        } else if (scenario == "label_patched_next_submission") {
+            streams = patchedNextSubmission(false);
+            judge = nextSubmissionVerdict;
         } else {
             throw std::runtime_error("unknown scenario: " + std::string(scenario));
         }

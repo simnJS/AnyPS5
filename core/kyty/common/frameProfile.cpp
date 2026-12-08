@@ -90,7 +90,7 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_suspend_lt_4_ms", "cp_suspend_lt_8_ms", "cp_suspend_ge_8_ms",
     "cp_wait_point",
     "cp_wait_host_ready", "cp_wait_execution", "cp_wait_release_mem", "cp_wait_write_data", "cp_wait_dma_data", "cp_wait_fallback",
-    "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
+    "cp_rewind_no_drain", "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
     "compute_compile_defects", "graphics_compile_defects",
     "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes",
     "translations", "translate_us"};

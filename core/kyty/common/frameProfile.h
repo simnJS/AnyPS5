@@ -129,6 +129,7 @@ enum class Counter : uint8_t {
 	CpWaitWriteData,
 	CpWaitDmaData,
 	CpWaitFallback,
+	CpRewindNoDrain,
 	GuestSuspendPointUs,
 	GuestFrameReadyUs,
 	LabelsReleased,

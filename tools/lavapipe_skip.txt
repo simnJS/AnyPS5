@@ -36,6 +36,12 @@ kyty_shim_cross_queue_cond_exec_label	same RenderContext/GuestMirror 64 GiB spar
 kyty_shim_cross_queue_label_descriptor_writes	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:474 on Mesa 26.2)
 kyty_shim_cross_queue_label_clock_write	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:474 on Mesa 26.2)
 kyty_shim_cross_queue_label_dma_write	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:474 on Mesa 26.2)
+kyty_shim_cross_queue_rewind_written_tail	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
+kyty_shim_cross_queue_rewind_gpu_written_tail	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
+kyty_shim_cross_queue_rewind_written_indirect_body	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
+kyty_shim_cross_queue_rewind_post_wait_dispatch	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
+kyty_shim_cross_queue_rewind_patched_next_submission	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
+kyty_shim_cross_queue_label_patched_next_submission	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (aborts at bufferCache.cpp:535 on Mesa 26.2)
 kyty_shim_wave_split_written_reads	same device requirement as kyty_shim_depth_target_alias, and the wave64 split it checks needs subgroups of 32
 kyty_shim_depth_meta_fill	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_image_heap_reads_cost	a GPU timing of the heap read marks: 67 million texel fetches per run, which llvmpipe runs on the CPU for minutes and whose timings would mean nothing
