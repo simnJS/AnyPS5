@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceJson2/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -461,6 +462,42 @@ void AppendText(String& string, std::string_view bytes) {
     std::memmove(string.text->characters + string.text->length, data, bytes.size());
     string.text->length += static_cast<std::uint32_t>(bytes.size());
     string.text->characters[string.text->length] = 0;
+}
+
+constexpr char HexDigits[17] = "0123456789abcdef";
+
+constexpr auto MakeAppendSafeTable() {
+    std::array<unsigned char, 256> table{};
+    for (unsigned i = 0x20; i < 256; ++i) {
+        if (i != '"' && i != '\\') table[i] = 1;
+    }
+    return table;
+}
+
+constexpr auto MakeCallbackSafeTable() {
+    std::array<unsigned char, 256> table{};
+    for (unsigned i = 0x20; i < 256; ++i) {
+        if (i != 0x7f && i != '"' && i != '/' && i != '\\') table[i] = 1;
+    }
+    return table;
+}
+
+constexpr auto AppendSafeChar = MakeAppendSafeTable();
+constexpr auto CallbackSafeChar = MakeCallbackSafeTable();
+
+std::size_t AppendToSpareCapacityWhileSafe(String& string, const char* data, std::size_t maxLen, const std::array<unsigned char, 256>& safeLut) {
+    auto* text = string.text;
+    if (!text || text->capacity <= text->length + 1) return 0;
+    const std::size_t available = static_cast<std::size_t>(text->capacity - text->length - 1);
+    const std::size_t limit = std::min(available, maxLen);
+    std::size_t run = 0;
+    while (run < limit && safeLut[static_cast<unsigned char>(data[run])]) ++run;
+    if (run > 0) {
+        std::memmove(text->characters + text->length, data, run);
+        text->length += static_cast<std::uint32_t>(run);
+        text->characters[text->length] = 0;
+    }
+    return run;
 }
 
 void Construct(String& string, std::string_view bytes) {
@@ -1811,7 +1848,16 @@ void AssignReal(Node& n, double value) {
 
 void AppendEscaped(std::string& out, std::string_view text) {
     out += '"';
-    for (const unsigned char c : text) {
+    const char* data = text.data();
+    const std::size_t size = text.size();
+    for (std::size_t i = 0; i < size;) {
+        const std::size_t start = i;
+        while (i < size && AppendSafeChar[static_cast<unsigned char>(data[i])]) ++i;
+        if (i > start) {
+            out.append(data + start, i - start);
+            if (i >= size) break;
+        }
+        const unsigned char c = static_cast<unsigned char>(data[i++]);
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -1820,65 +1866,91 @@ void AppendEscaped(std::string& out, std::string_view text) {
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buffer[8];
-                    std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
-                    out += buffer;
-                } else out += static_cast<char>(c);
+            default: {
+                const char escaped[6]{'\\', 'u', '0', '0', HexDigits[(c >> 4) & 0x0f], HexDigits[c & 0x0f]};
+                out.append(escaped, sizeof(escaped));
+                break;
+            }
         }
     }
     out += '"';
 }
 
-std::string RealText(double value) {
-    if (!std::isfinite(value)) throw std::runtime_error("sce::Json: cannot serialize a non-finite number");
-    char buffer[32];
-    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 17);
-    if (result.ec != std::errc{}) throw std::runtime_error("sce::Json: real number formatting failed");
-    return std::string(buffer, result.ptr);
-}
-
-void AppendReal(std::string& out, double value) {
+std::string_view FormatRealView(double value, char (&buffer)[32]) {
     if (!std::isfinite(value)) {
         const auto settings = FloatConfiguration();
         if (settings.enabled) {
-            if (settings.format == 0) AppendEscaped(out, SpecialFloatText(value));
-            else out += settings.format == 1 ? "null" : SpecialFloatText(value);
-            return;
+            if (settings.format == 0) {
+                if (std::isnan(value)) return "\"nan\"";
+                return value < 0 ? "\"-inf\"" : "\"inf\"";
+            }
+            if (settings.format == 1) return "null";
+            return SpecialFloatText(value);
         }
+        throw std::runtime_error("sce::Json: cannot serialize a non-finite number");
     }
-    out += RealText(value);
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 17);
+    if (result.ec != std::errc{}) throw std::runtime_error("sce::Json: real number formatting failed");
+    return std::string_view(buffer, static_cast<std::size_t>(result.ptr - buffer));
+}
+
+bool TryFormatScalar(const Node& n, char (&buffer)[32], std::string_view& out) {
+    switch (n.type) {
+        case TypeNull: out = "null"; return true;
+        case TypeBoolean: out = n.boolean ? "true" : "false"; return true;
+        case TypeInteger: {
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), n.integer);
+            out = std::string_view(buffer, static_cast<std::size_t>(result.ptr - buffer));
+            return true;
+        }
+        case TypeUInteger: {
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), n.uinteger);
+            out = std::string_view(buffer, static_cast<std::size_t>(result.ptr - buffer));
+            return true;
+        }
+        case TypeReal:
+            if (!std::isfinite(n.real) && FloatConfiguration().enabled) return false;
+            out = FormatRealView(n.real, buffer);
+            return true;
+        default:
+            return false;
+    }
+}
+
+void AppendReal(std::string& out, double value) {
+    char buffer[32];
+    out.append(FormatRealView(value, buffer));
 }
 
 int Serialize(std::string& out, const Node& n) {
-    switch (n.type) {
-        case TypeNull: out += "null"; return 0;
-        case TypeBoolean: out += n.boolean ? "true" : "false"; return 0;
-        case TypeInteger: out += std::to_string(n.integer); return 0;
-        case TypeUInteger: out += std::to_string(n.uinteger); return 0;
-        case TypeReal: {
-            if (!std::isfinite(n.real) && FloatConfiguration().enabled) {
-                CallbackScope scope;
-                const auto handlers = HandlersOf(n);
-                if (scope.entered && handlers.specialFloat) {
-                    Value replacement{};
-                    int result = 0;
-                    try {
-                        bool error = false;
-                        RecoverSpecial(n, handlers, 0, n.real, replacement, &error);
-                        result = error ? JsonErrorSpecialFloat : Serialize(out, replacement);
-                    } catch (...) {
-                        Destroy(replacement);
-                        throw;
-                    }
-                    Destroy(replacement);
-                    return result;
-                }
+    if (n.type == TypeReal && !std::isfinite(n.real) && FloatConfiguration().enabled) {
+        CallbackScope scope;
+        const auto handlers = HandlersOf(n);
+        if (scope.entered && handlers.specialFloat) {
+            Value replacement{};
+            int result = 0;
+            try {
+                bool error = false;
+                RecoverSpecial(n, handlers, 0, n.real, replacement, &error);
+                result = error ? JsonErrorSpecialFloat : Serialize(out, replacement);
+            } catch (...) {
+                Destroy(replacement);
+                throw;
             }
-            AppendReal(out, n.real);
-            return 0;
+            Destroy(replacement);
+            return result;
         }
+        AppendReal(out, n.real);
+        return 0;
+    }
+    if (n.type >= TypeNull && n.type <= TypeReal) {
+        char buffer[32];
+        std::string_view scalar;
+        if (!TryFormatScalar(n, buffer, scalar)) scalar = FormatRealView(n.real, buffer);
+        out.append(scalar);
+        return 0;
+    }
+    switch (n.type) {
         case TypeString: AppendEscaped(out, View(*n.string)); return 0;
         case TypeArray: {
             out += '[';
@@ -1906,6 +1978,8 @@ int Serialize(std::string& out, const Node& n) {
             out += '}';
             return 0;
         }
+        default:
+            break;
     }
     throw std::runtime_error("sce::Json: invalid value type");
 }
@@ -2187,9 +2261,9 @@ public:
         }
         if (value.type == TypeReal && !FloatConfiguration().enabled) { AppendLegacyReal(buffer, value.real); return Emit(); }
         if (value.type >= TypeNull && value.type <= TypeReal) {
-            std::string scalar;
-            const int status = Serialize(scalar, value);
-            if (status < 0) return status;
+            char buf[32];
+            std::string_view scalar;
+            if (!TryFormatScalar(value, buf, scalar)) scalar = FormatRealView(value.real, buf);
             AppendText(buffer, scalar);
             return Emit();
         }
@@ -2233,7 +2307,7 @@ private:
     void Character(char character) { if (character) AppendText(buffer, std::string_view(&character, 1)); }
     int Emit() {
         if (collect) {
-            if (destination) { AppendText(*destination, Characters(buffer)); ClearText(buffer); }
+            if (destination) { AppendText(*destination, View(buffer)); ClearText(buffer); }
             return callback(*destination, context);
         }
         const int result = callback(buffer, context);
@@ -2242,8 +2316,21 @@ private:
     }
     void Escape(const String& string) {
         Character('"');
-        for (const unsigned char character : View(string)) {
-            switch (character) {
+        const auto view = View(string);
+        const char* data = view.data();
+        const std::size_t size = view.size();
+        for (std::size_t i = 0; i < size;) {
+            const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (CallbackSafeChar[c]) {
+                if (const std::size_t copied = AppendToSpareCapacityWhileSafe(buffer, data + i, size - i, CallbackSafeChar)) {
+                    i += copied;
+                    continue;
+                }
+                Character(static_cast<char>(c));
+                ++i;
+                continue;
+            }
+            switch (c) {
                 case '\b': AppendText(buffer, "\\b"); break;
                 case '\t': AppendText(buffer, "\\t"); break;
                 case '\n': AppendText(buffer, "\\n"); break;
@@ -2252,13 +2339,13 @@ private:
                 case '"': AppendText(buffer, "\\\""); break;
                 case '/': AppendText(buffer, "\\/"); break;
                 case '\\': AppendText(buffer, "\\\\"); break;
-                default:
-                    if (character < 0x20 || character == 0x7f) {
-                        char escaped[7];
-                        std::snprintf(escaped, sizeof(escaped), "\\u%04x", character);
-                        AppendText(buffer, escaped);
-                    } else Character(static_cast<char>(character));
+                default: {
+                    const char escaped[6]{'\\', 'u', '0', '0', HexDigits[(c >> 4) & 0x0f], HexDigits[c & 0x0f]};
+                    AppendText(buffer, std::string_view(escaped, sizeof(escaped)));
+                    break;
+                }
             }
+            ++i;
         }
         Character('"');
     }
@@ -2366,6 +2453,19 @@ private:
     int current = -2;
     int readError = 0;
 
+    static bool IsSpace(int ch) {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+    }
+    bool refill() {
+        if (remaining == 0) return false;
+        const std::size_t count = std::min(sizeof(buffer), remaining);
+        if (!GuestCopyIn_nid_no_patch(buffer, text, count)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        text += count;
+        remaining -= count;
+        buffered = count;
+        cursor = 0;
+        return true;
+    }
     int peek() {
         if (current != -2) return current;
         if (read != nullptr) {
@@ -2374,17 +2474,12 @@ private:
             current = readError < 0 ? -1 : static_cast<unsigned char>(character);
         } else if (cursor < buffered) {
             current = static_cast<unsigned char>(buffer[cursor++]);
-        } else if (remaining == 0) {
+        } else if (!refill()) {
             readError = JsonErrorParse;
             current = -1;
         } else {
-            const std::size_t count = std::min(sizeof(buffer), remaining);
-            if (!GuestCopyIn_nid_no_patch(buffer, text, count)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-            text += count;
-            remaining -= count;
-            buffered = count;
-            cursor = 1;
             current = static_cast<unsigned char>(buffer[0]);
+            cursor = 1;
         }
         return current;
     }
@@ -2393,7 +2488,19 @@ private:
         if (character >= 0) current = -2;
         return character;
     }
-    void skip() { while (peek() == ' ' || peek() == '\t' || peek() == '\n' || peek() == '\r') take(); }
+    void skip() {
+        if (read == nullptr) {
+            if (current != -2) {
+                if (!IsSpace(current)) return;
+                current = -2;
+            }
+            for (;;) {
+                while (cursor < buffered && IsSpace(static_cast<unsigned char>(buffer[cursor]))) ++cursor;
+                if (cursor < buffered || !refill()) return;
+            }
+        }
+        while (IsSpace(peek())) take();
+    }
     bool literal(const char* word) {
         for (; *word != '\0'; ++word) {
             if (peek() != static_cast<unsigned char>(*word)) return false;
@@ -2430,7 +2537,21 @@ private:
         if (AllocationOperation::Failed()) return false;
         if (peek() < 0 || peek() != '"') return false;
         take();
-        while (peek() >= 0 && peek() != '"') {
+        for (;;) {
+            if constexpr (std::is_same_v<Output, ParsedText>) {
+                if (read == nullptr && current == -2) {
+                    if (cursor == buffered) refill();
+                    if (cursor < buffered) {
+                        if (const std::size_t copied = AppendToSpareCapacityWhileSafe(
+                                out.string, buffer + cursor, buffered - cursor, AppendSafeChar)) {
+                            cursor += copied;
+                            continue;
+                        }
+                    }
+                }
+            }
+            const int p = peek();
+            if (p < 0 || p == '"') break;
             const int c = take();
             if (static_cast<unsigned char>(c) < 0x20) return false;
             if (c != '\\') { out += c; continue; }
@@ -2465,7 +2586,15 @@ private:
     void Admit(Node& out, const Value* parent) { PrepareValueAdmission(out, parent); }
     bool number(Node& out, const Value* parent) {
         ScopedString token{std::string_view{}};
-        auto append = [&](char character) { AppendText(token.string, {&character, 1}); };
+        auto append = [&](char character) {
+            auto* textData = token.string.text;
+            if (textData && textData->capacity > textData->length + 1) {
+                textData->characters[textData->length++] = character;
+                textData->characters[textData->length] = 0;
+            } else {
+                AppendText(token.string, {&character, 1});
+            }
+        };
         if (peek() >= 0 && peek() == '-') append(static_cast<char>(take()));
         if (peek() < 0 || peek() < '0' || peek() > '9') return false;
         while (peek() >= '0' && peek() <= '9') append(static_cast<char>(take()));
@@ -2492,17 +2621,28 @@ private:
         }
         if (integral) {
             errno = 0;
+            const char* begin = text.data();
+            const char* end = begin + text.size();
             if (text[0] == '-') {
-                const long long value = std::strtoll(Characters(token.string), nullptr, 10);
-                if (errno == 0) { SetType(out, TypeInteger); out.integer = value; Admit(out, parent); return true; }
+                std::int64_t value = 0;
+                const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+                if (ec == std::errc{} && ptr == end) {
+                    SetType(out, TypeInteger);
+                    out.integer = value;
+                    Admit(out, parent);
+                    return true;
+                }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             } else {
-                const unsigned long long value = std::strtoull(Characters(token.string), nullptr, 10);
-                if (errno == 0) {
+                std::uint64_t value = 0;
+                const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+                if (ec == std::errc{} && ptr == end) {
                     SetType(out, TypeUInteger);
                     out.uinteger = value;
                     Admit(out, parent);
                     return true;
                 }
+                if (ec == std::errc::result_out_of_range) errno = ERANGE;
             }
         }
         const double real = ParseDecimal(text);
@@ -3243,18 +3383,21 @@ int APS5_VABI _ZN3sce4Json5Value9serializeERNS0_6StringE(Value* self, String* ou
     return SerializeCallbackValue(self, out, SerializationSucceeded, nullptr, true);
 }
 void APS5_VABI _ZNK3sce4Json5Value8toStringERNS0_6StringE(const Value* self, String* out) {
-    std::string text;
-    if (self->type == TypeString) AppendText(*out, Characters(*self->string));
-    else {
-        if (self->type == TypeArray) text = "array";
-        else if (self->type == TypeObject) text = "object";
-        else if (self->type == TypeReal) {
-            if (!FloatConfiguration().enabled) { AppendLegacyReal(*out, self->real); return; }
-            AppendReal(text, self->real);
-        }
-        else Serialize(text, *self);
-        AppendText(*out, text);
+    if (self->type == TypeString) { AppendText(*out, Characters(*self->string)); return; }
+    if (self->type == TypeArray) { AppendText(*out, "array"); return; }
+    if (self->type == TypeObject) { AppendText(*out, "object"); return; }
+    char buffer[32];
+    if (self->type == TypeReal) {
+        if (!FloatConfiguration().enabled) { AppendLegacyReal(*out, self->real); return; }
+        AppendText(*out, FormatRealView(self->real, buffer));
+        return;
     }
+    std::string_view view;
+    if (TryFormatScalar(*self, buffer, view)) {
+        AppendText(*out, view);
+        return;
+    }
+    throw std::runtime_error("sce::Json: invalid value type");
 }
 
 int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5_(Value* out, ParserReadCallback read, void* context) {
