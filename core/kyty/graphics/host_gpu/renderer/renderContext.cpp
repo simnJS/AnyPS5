@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
+#include "common/smallVector.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
@@ -476,8 +477,11 @@ void RenderContext::WriteFromCompletion(void* destination, const void* data,
 	LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
 }
 
-void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size) noexcept {
+void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note_texture) noexcept {
 	std::vector<std::pair<uint64_t, uint64_t>> gpu_pages;
+	if (note_texture) {
+		m_texture_cache.NoteCompletionWrite(vaddr, size);
+	}
 	m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size, gpu_pages);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	const bool avoid_blocking = CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
@@ -523,11 +527,18 @@ void RenderContext::WriteQwordsFromCompletion(void* destination, const uint64_t*
 	const auto size = uint64_t {count - 1u} * stride + sizeof(uint64_t);
 	if (GuestRange {vaddr, size}.Valid() &&
 	    LibKernel::Memory::TryWriteBackingQwords(vaddr, values, count, stride)) {
+		Common::SmallVector<uint64_t, 16> watched;
 		for (uint32_t i = 0; i < count; i++) {
 			const auto address = vaddr + i * stride;
 			if (m_page_manager.IsWatched(address & ~(TRACKER_PAGE_SIZE - 1))) {
-				NoteCompletionWrite(address, sizeof(uint64_t));
+				watched.push_back(address);
 			}
+		}
+		for (const auto address: watched) {
+			m_texture_cache.NoteCompletionWrite(address, sizeof(uint64_t));
+		}
+		for (const auto address: watched) {
+			NoteCompletionWrite(address, sizeof(uint64_t), false);
 		}
 		return;
 	}

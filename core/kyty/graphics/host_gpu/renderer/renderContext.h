@@ -196,7 +196,7 @@ private:
 	void ProfileFlip() noexcept;
 	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early);
-	void NoteCompletionWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note_texture = true) noexcept;
 	bool ReserveMirrorRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime);

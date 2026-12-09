@@ -172,7 +172,8 @@ public:
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
 	bool               InvalidateMemory(uint64_t address, uint64_t size);
-	void               FlushLazyReadback(uint64_t address, uint64_t size);
+	void               NoteCompletionWrite(uint64_t address, uint64_t size);
+	void               FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer = true);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
@@ -742,7 +743,7 @@ private:
 	                                          uint64_t buffer_offset);
 	void               ArmLazyReadback(Image& image);
 	void               DisarmLazyReadback(Image& image);
-	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images);
+	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images, bool mark_consumer);
 	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address,
 	                                          uint64_t size) noexcept;
 	[[nodiscard]] bool        HasArmedReadback(uint64_t address, uint64_t size) KYTY_REQUIRES(m_lock);
@@ -773,8 +774,14 @@ private:
 	AtomicPageCounts                                  m_lazy_readback_pages;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache KYTY_GUARDED_BY(m_lock);
 	std::unordered_set<ImageId>                       m_download_images KYTY_GUARDED_BY(m_lock);
+	struct CompletionWrite {
+		uint64_t begin    = 0;
+		uint64_t end      = 0;
+		uint64_t sequence = 0;
+	};
 	Common::AnnotatedMutex                            m_write_back_mutex;
 	std::vector<std::shared_ptr<WriteBack>>           m_write_backs KYTY_GUARDED_BY(m_write_back_mutex);
+	std::vector<CompletionWrite>                      m_completion_writes KYTY_GUARDED_BY(m_write_back_mutex);
 	std::unordered_set<uint64_t>                      m_readback_consumers;
 	std::atomic<uint32_t>                             m_lazy_images {0};
 	struct DiscardedTarget {

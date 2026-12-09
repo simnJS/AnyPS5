@@ -557,7 +557,8 @@ TextureCache::~TextureCache() {
 		ErasePendingMetaClearsLocked(m_pending_meta_clears.begin(), m_pending_meta_clears.end());
 	}
 	ClearDccMetadataWatch();
-	m_slot_images.ForEach([&](ImageId id, const Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	m_slot_images.ForEach([&](ImageId id, Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		DisarmLazyReadback(image);
 		if (image.registered) {
 			UnregisterImage(id);
 		}
@@ -1330,6 +1331,7 @@ void TextureCache::RegisterImage(ImageId id) {
 void TextureCache::UnregisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	image.HeapChanged();
+	DisarmLazyReadback(image);
 	UntrackImage(id);
 	if (image.partial_candidate) {
 		image.partial_candidate = false;
@@ -1769,7 +1771,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 }
 
 void TextureCache::TrackImageDownload(ImageId id, Image& image) {
-	const auto& info   = image.info;
+	const auto& info = image.info;
 	if (!info.IsTiled()) {
 		if (info.data.size >= LazyReadbackBytes &&
 		    !m_readback_consumers.contains(ReadbackConsumerKey(info))) {
@@ -1777,7 +1779,17 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 			return;
 		}
 		m_download_images.insert(id);
+		return;
 	}
+	if (image.depth_id || info.data.Empty() || !CanDownload(image)) {
+		return;
+	}
+	if (info.data.size < LazyReadbackBytes &&
+	    m_readback_consumers.contains(ReadbackConsumerKey(info))) {
+		m_download_images.insert(id);
+		return;
+	}
+	ArmLazyReadback(image);
 }
 
 uint64_t TextureCache::ReadbackConsumerKey(const ImageInfo& info) noexcept {
@@ -1830,7 +1842,7 @@ bool TextureCache::HasArmedReadback(uint64_t address, uint64_t size) {
 	return armed;
 }
 
-void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size) {
+void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer) {
 	if (size == 0 || m_lazy_images.load(std::memory_order_acquire) == 0 ||
 	    !MayHoldLazyReadbackPages(address, size)) {
 		return;
@@ -1850,10 +1862,10 @@ void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size) {
 		return;
 	}
 	m_scheduler.Context().GetGpu().SendUrgentCommandSync(
-	    [this, armed = std::move(armed)] { FlushLazyImages(armed); }, false);
+	    [this, armed = std::move(armed), mark_consumer] { FlushLazyImages(armed, mark_consumer); }, false);
 }
 
-void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images) {
+void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images, bool mark_consumer) {
 	bool downloaded = false;
 	{
 		Common::ScopedLock lock {m_lock};
@@ -1862,7 +1874,9 @@ void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>>
 			if (image == nullptr || image->serial != serial || image->readback_begin == 0) {
 				continue;
 			}
-			m_readback_consumers.insert(ReadbackConsumerKey(image->info));
+			if (mark_consumer) {
+				m_readback_consumers.insert(ReadbackConsumerKey(image->info));
+			}
 			if (image->IsGpuModified() && DownloadImageMemory(id)) {
 				downloaded = true;
 			}
@@ -2111,8 +2125,17 @@ void TextureCache::FinishReplacementCopy(Image& destination, ImageId source_id) 
 	destination.MarkGpuModified();
 	SyncGpuModifiedPages(destination);
 	destination.gpu_write_sequence = std::max(own, source.gpu_write_sequence);
-	if (source.readback_begin != 0 || m_download_images.contains(source_id)) {
+	if (m_download_images.contains(source_id)) {
 		(void)DownloadImageMemory(source_id);
+	} else if (source.readback_begin != 0) {
+		if (source.info.IsTiled() && !destination.depth_id && !destination.info.data.Empty() &&
+		    destination.info.data.address <= source.info.data.address &&
+		    destination.info.data.End() >= source.info.data.End() &&
+		    CanDownload(destination)) {
+			ArmLazyReadback(destination);
+		} else {
+			(void)DownloadImageMemory(source_id);
+		}
 	}
 }
 
@@ -4844,7 +4867,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.MarkGpuModified();
 	SyncGpuModifiedPages(image);
 	image.gpu_write_sequence =
-	    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 	DropPendingMetaClears(image.info.data.address, image.info.data.size);
 }
 
@@ -5079,7 +5102,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	}
 	if (keep_clear_content && image.IsGpuModified() && !image.IsBufferModified() && !image.IsCpuDirty()) {
 		image.LayoutChanged(false);
-		image.gpu_write_sequence = Image::gpu_write_sequences.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		image.gpu_write_sequence = Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 	} else {
 		CommitGpuWrite(image);
@@ -5474,9 +5497,30 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
 	auto write_back = std::make_shared<WriteBack>(range, m_scheduler.CurrentTick());
+	Common::SmallVector<GuestRange, 16> superseded;
 	{
 		Common::ScopedLock write_back_lock {m_write_back_mutex};
+		for (const auto& entry: m_completion_writes) {
+			if (entry.sequence > image.gpu_write_sequence &&
+			    entry.begin < range.End() && range.address < entry.end) {
+				const auto first = std::max(entry.begin, range.address);
+				const auto last  = std::min(entry.end, range.End());
+				superseded.push_back({first, last - first});
+			}
+		}
 		m_write_backs.push_back(write_back);
+		std::erase_if(m_completion_writes, [&](const CompletionWrite& entry) {
+			const auto entry_size = entry.end - entry.begin;
+			return !MayHoldGpuModifiedImages(entry.begin, entry_size) &&
+			       (m_lazy_images.load(std::memory_order_acquire) == 0 ||
+			        !MayHoldLazyReadbackPages(entry.begin, entry_size));
+		});
+	}
+	if (superseded.size() != 0) {
+		Common::ScopedLock publication_lock {write_back->publication_mutex};
+		for (const auto& covered: superseded) {
+			write_back->superseded.Add(covered.address, covered.size);
+		}
 	}
 	if (m_readback_storage_images) {
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
@@ -5562,6 +5606,30 @@ void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size
 		Common::ScopedLock publication_lock {write_back->publication_mutex};
 		write_back->superseded.Add(first, last - first);
 	}
+}
+
+void TextureCache::NoteCompletionWrite(uint64_t address, uint64_t size) {
+	if (size == 0 || !GuestRange {address, size}.Valid()) {
+		return;
+	}
+	ProtectPendingImageWriteBacks(address, size);
+	if (!MayHoldGpuModifiedImages(address, size) &&
+	    (m_lazy_images.load(std::memory_order_acquire) == 0 || !MayHoldLazyReadbackPages(address, size))) {
+		return;
+	}
+	const auto end      = address + size;
+	const auto sequence = Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+	Common::ScopedLock write_back_lock {m_write_back_mutex};
+	std::erase_if(m_completion_writes, [&](const CompletionWrite& entry) {
+		if (entry.begin >= address && entry.end <= end) {
+			return true;
+		}
+		const auto entry_size = entry.end - entry.begin;
+		return !MayHoldGpuModifiedImages(entry.begin, entry_size) &&
+		       (m_lazy_images.load(std::memory_order_acquire) == 0 ||
+		        !MayHoldLazyReadbackPages(entry.begin, entry_size));
+	});
+	m_completion_writes.push_back({address, end, sequence});
 }
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
@@ -5755,7 +5823,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	if (CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread()) {
 		return InvalidateFromCompletion(address, size);
 	}
-	FlushLazyReadback(address, size);
+	FlushLazyReadback(address, size, false);
 	Common::ScopedLock lock {m_lock};
 	return InvalidateLocked(address, size);
 }
@@ -5763,7 +5831,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 bool TextureCache::InvalidateFromCompletion(uint64_t address, uint64_t size) {
 	auto& gpu = m_scheduler.Context().GetGpu();
 	if (gpu.IsStopping()) {
-		FlushLazyReadback(address, size);
+		FlushLazyReadback(address, size, false);
 		Common::ScopedLock lock {m_lock};
 		return InvalidateLocked(address, size);
 	}
@@ -6252,6 +6320,13 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
+	if (size != 0) {
+		const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+		Common::ScopedLock write_back_lock {m_write_back_mutex};
+		std::erase_if(m_completion_writes, [&](const CompletionWrite& entry) {
+			return entry.begin < end && address < entry.end;
+		});
+	}
 	DiscardParkedImages(address, size);
 	const auto meta_first = m_surface_metas.lower_bound(address);
 	const auto meta_last  = m_surface_metas.lower_bound(address + size);

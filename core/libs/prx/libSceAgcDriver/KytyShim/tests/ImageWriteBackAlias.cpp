@@ -3,8 +3,11 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/occlusionQueries.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -1705,6 +1708,262 @@ const char* CheckAliasedCandidateColorClear(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* CheckTiledImageLazyReadback(GraphicContext& graphics) {
+	constexpr uint64_t MapBytes = 0x30000;
+	void* mapped_ptr = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped_ptr, MapBytes, CpuReadWrite, 0) != 0 || mapped_ptr == nullptr) {
+		return "could not map guest backing for tiled lazy readback";
+	}
+	const auto mapped = reinterpret_cast<uint64_t>(mapped_ptr);
+	const auto addr0  = (mapped + 0xffffu) & ~uint64_t {0xffffu};
+	const auto addr1  = addr0 + 0x10000u;
+	if (addr1 + 0x10000u > mapped + MapBytes) {
+		(void)sceKernelMunmap(mapped, MapBytes);
+		return "aligned tiled slots exceeded mapped guest backing";
+	}
+
+	std::vector<uint16_t> sentinel(0x20000u / sizeof(uint16_t), 0xbeefu);
+	Libs::LibKernel::Memory::WriteBacking(addr0, sentinel.data(), sentinel.size() * sizeof(uint16_t));
+
+	TextureCache::ImageDesc desc {};
+	desc.info.data.address      = addr0;
+	desc.info.pixel_format      = vk::Format::eR16G16B16A16Sfloat;
+	desc.info.guest_format      = Prospero::BufferFormat::k16_16_16_16Float;
+	desc.info.tile_mode         = Prospero::TileMode::kRenderTarget;
+	desc.info.extent            = vk::Extent3D {9u, 1u, 1u};
+	desc.info.pitch             = 9u;
+	desc.info.resources.levels  = 1u;
+	desc.info.resources.layers  = 1u;
+	desc.info.UpdateSize();
+	desc.type             = TextureCache::BindingType::RenderTarget;
+	desc.view_info.format = desc.info.pixel_format;
+	desc.view_info.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+
+	if (!desc.info.IsTiled() || desc.info.data.size != 0x10000u) {
+		(void)sceKernelMunmap(mapped, MapBytes);
+		return "tiled test image descriptor did not match expected 64 KiB layout";
+	}
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto&            gpu       = renderer.GetGpu();
+		auto&            scheduler = renderer.GetCommandScheduler();
+		auto&            textures  = renderer.GetTextureCache();
+		CommandProcessor producer(renderer, 0);
+
+		bool armed0 = false;
+		gpu.SendCommandSync([&] {
+			renderer.MapMemory(mapped, MapBytes);
+			producer.Reset();
+			scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+			(void)renderer.InvalidateMemory(mapped, MapBytes);
+			const auto id = textures.FindImage(desc);
+			(void)textures.FindRenderTarget(id, desc);
+			armed0 = id && textures.GetImage(id).readback_begin != 0u &&
+			         textures.MayHoldLazyReadbackPages(addr0, desc.info.data.size);
+			if (armed0) {
+				auto& image = textures.GetImage(id);
+				const auto command = scheduler.Current().Handle();
+				image.Transit(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite, {}, command);
+				const vk::ClearColorValue clear {std::array<float, 4> {0.5f, 0.25f, 0.75f, 1.0f}};
+				const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+				command.clearColorImage(image.backing.image, image.TransferDstLayout(), &clear, 1u, &range);
+				textures.MarkGpuWritten(id);
+			}
+		});
+		if (!armed0) {
+			failure = "tiled GPU-written image did not arm lazy readback";
+		}
+
+		if (failure == nullptr) {
+			textures.FlushLazyReadback(addr0, 1u);
+			if (textures.MayHoldLazyReadbackPages(addr0, desc.info.data.size)) {
+				failure = "FlushLazyReadback did not disarm tiled image";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::array<uint16_t, 4> pixel0 {};
+			std::array<uint16_t, 4> pixel8 {};
+			const std::array<uint16_t, 4> expected {0x3800u, 0x3400u, 0x3a00u, 0x3c00u};
+			if (!Libs::LibKernel::Memory::TryReadBacking(addr0, pixel0.data(), sizeof(pixel0)) ||
+			    !Libs::LibKernel::Memory::TryReadBacking(addr0 + 0x2100u, pixel8.data(), sizeof(pixel8)) ||
+			    pixel0 != expected || pixel8 != expected) {
+				failure = "tiled lazy readback did not write swizzled texels to guest backing";
+			}
+		}
+
+		if (failure == nullptr) {
+			desc.info.data.address = addr1;
+			bool armed1_before = false;
+			bool armed1_after  = false;
+			gpu.SendCommandSync([&] {
+				const auto id1 = textures.FindImage(desc);
+				(void)textures.FindRenderTarget(id1, desc);
+				armed1_before = id1 && textures.GetImage(id1).readback_begin != 0u &&
+				                textures.MayHoldLazyReadbackPages(addr1, desc.info.data.size);
+			});
+			(void)textures.InvalidateMemory(addr1, 1u);
+			gpu.SendCommandSync([&] {
+				const auto id2 = textures.FindImage(desc);
+				(void)textures.FindRenderTarget(id2, desc);
+				armed1_after = id2 && textures.GetImage(id2).readback_begin != 0u &&
+				               textures.MayHoldLazyReadbackPages(addr1, desc.info.data.size);
+			});
+			if (!armed1_before || !armed1_after) {
+				failure = "CPU write invalidation promoted tiled lazy readback into eager download";
+			}
+		}
+
+		gpu.SendCommandSync([&] {
+			scheduler.Finish();
+			renderer.UnmapMemory(mapped, MapBytes);
+		});
+	}
+
+	if (sceKernelMunmap(mapped, MapBytes) != 0 && failure == nullptr) {
+		failure = "could not unmap tiled lazy readback guest backing";
+	}
+	return failure;
+}
+
+const char* CheckTiledLazyReadbackKeepsCompletionWrites(GraphicContext& graphics) {
+	constexpr uint64_t MapBytes = 0x40000u;
+	void* mapped_ptr = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped_ptr, MapBytes, CpuReadWrite, 0) != 0 || mapped_ptr == nullptr) {
+		return "could not map occlusion completion ordering backing";
+	}
+	const auto mapped = reinterpret_cast<uint64_t>(mapped_ptr);
+	const auto addr0  = (mapped + 0xffffu) & ~uint64_t {0xffffu};
+	if (addr0 + 0x10000u > mapped + MapBytes) {
+		(void)sceKernelMunmap(mapped, MapBytes);
+		return "aligned occlusion completion slot exceeded mapped backing";
+	}
+
+	std::vector<uint16_t> sentinel(0x10000u / sizeof(uint16_t), 0xbeefu);
+	Libs::LibKernel::Memory::WriteBacking(addr0, sentinel.data(), sentinel.size() * sizeof(uint16_t));
+
+	TextureCache::ImageDesc desc {};
+	desc.info.data.address      = addr0;
+	desc.info.pixel_format      = vk::Format::eR16G16B16A16Sfloat;
+	desc.info.guest_format      = Prospero::BufferFormat::k16_16_16_16Float;
+	desc.info.tile_mode         = Prospero::TileMode::kRenderTarget;
+	desc.info.extent            = vk::Extent3D {9u, 1u, 1u};
+	desc.info.pitch             = 9u;
+	desc.info.resources.levels  = 1u;
+	desc.info.resources.layers  = 1u;
+	desc.info.UpdateSize();
+	desc.type             = TextureCache::BindingType::RenderTarget;
+	desc.view_info.format = desc.info.pixel_format;
+	desc.view_info.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto&            gpu       = renderer.GetGpu();
+		auto&            scheduler = renderer.GetCommandScheduler();
+		auto&            textures  = renderer.GetTextureCache();
+		auto&            queries   = renderer.GetOcclusionQueries();
+		CommandProcessor producer(renderer, 0);
+		if (!queries.Enabled()) {
+			(void)sceKernelMunmap(mapped, MapBytes);
+			return "occlusion completion ordering test needs an occlusion query pool";
+		}
+
+		bool     armed     = false;
+		uint64_t dump_tick = 0;
+		gpu.SendCommandSync([&] {
+			renderer.MapMemory(mapped, MapBytes);
+			producer.Reset();
+			scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+			(void)renderer.InvalidateMemory(mapped, MapBytes);
+			const auto id = textures.FindImage(desc);
+			(void)textures.FindRenderTarget(id, desc);
+			armed = id && textures.GetImage(id).readback_begin != 0u &&
+			        textures.MayHoldLazyReadbackPages(addr0, desc.info.data.size);
+			if (armed) {
+				auto& image = textures.GetImage(id);
+				const auto command = scheduler.Current().Handle();
+				image.Transit(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite, {}, command);
+				const vk::ClearColorValue clear {std::array<float, 4> {0.5f, 0.25f, 0.75f, 1.0f}};
+				const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+				command.clearColorImage(image.backing.image, image.TransferDstLayout(), &clear, 1u, &range);
+				textures.MarkGpuWritten(id);
+				dump_tick = scheduler.CurrentTick();
+				queries.Dump(scheduler, addr0);
+			}
+			scheduler.Finish();
+			if (dump_tick != 0u) {
+				scheduler.WaitPriorityOperations(dump_tick);
+			}
+		});
+		gpu.SendUrgentCommandSync([&] {}, false);
+		gpu.SendCommandSync([&] { scheduler.Finish(); });
+		if (!armed) {
+			failure = "tiled image in occlusion completion test did not arm lazy readback";
+		} else if (textures.MayHoldLazyReadbackPages(addr0, desc.info.data.size)) {
+			failure = "occlusion completion write did not flush and disarm tiled image";
+		}
+
+		const std::array<uint16_t, 4> expected {0x3800u, 0x3400u, 0x3a00u, 0x3c00u};
+		if (failure == nullptr) {
+			for (uint32_t db = 0; db < OcclusionCounters::DbCount; ++db) {
+				uint64_t qword = 0;
+				if (!Libs::LibKernel::Memory::TryReadBacking(addr0 + db * OcclusionCounters::DbStride,
+				                                            &qword, sizeof(qword)) ||
+				    (qword & OcclusionCounters::ReadyBit) == 0u) {
+					failure = "tiled lazy readback overwrote newer occlusion completion write";
+					break;
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			std::array<uint16_t, 4> gap_pixel {};
+			std::array<uint16_t, 4> pixel8 {};
+			if (!Libs::LibKernel::Memory::TryReadBacking(addr0 + sizeof(uint64_t), gap_pixel.data(),
+			                                            sizeof(gap_pixel)) ||
+			    !Libs::LibKernel::Memory::TryReadBacking(addr0 + 0x2100u, pixel8.data(), sizeof(pixel8)) ||
+			    gap_pixel != expected || pixel8 != expected) {
+				failure = "tiled lazy readback did not publish bytes uncovered by occlusion dump";
+			}
+		}
+
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] {
+				const auto id = textures.FindImage(desc);
+				(void)textures.FindRenderTarget(id, desc);
+				auto& image = textures.GetImage(id);
+				const auto command = scheduler.Current().Handle();
+				image.Transit(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite, {}, command);
+				const vk::ClearColorValue clear {std::array<float, 4> {0.5f, 0.25f, 0.75f, 1.0f}};
+				const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+				command.clearColorImage(image.backing.image, image.TransferDstLayout(), &clear, 1u, &range);
+				textures.MarkGpuWritten(id);
+			});
+			textures.FlushLazyReadback(addr0, 1u);
+			std::array<uint16_t, 4> pixel0 {};
+			if (!Libs::LibKernel::Memory::TryReadBacking(addr0, pixel0.data(), sizeof(pixel0)) ||
+			    pixel0 != expected) {
+				failure = "newer tiled GPU clear did not overwrite older completion write on readback";
+			}
+		}
+
+		gpu.SendCommandSync([&] {
+			scheduler.Finish();
+			renderer.UnmapMemory(mapped, MapBytes);
+		});
+	}
+
+	if (sceKernelMunmap(mapped, MapBytes) != 0 && failure == nullptr) {
+		failure = "could not unmap occlusion completion ordering backing";
+	}
+	return failure;
+}
+
 extern "C" int RunKytyImageWriteBackAliasTest() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -1822,6 +2081,12 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 	}
 	if (failure == nullptr) {
 		failure = CheckAliasedCandidateColorClear(graphics);
+	}
+	if (failure == nullptr) {
+		failure = CheckTiledImageLazyReadback(graphics);
+	}
+	if (failure == nullptr) {
+		failure = CheckTiledLazyReadbackKeepsCompletionWrites(graphics);
 	}
 	if (sceKernelMunmap(address, GuestBytes) != 0) {
 		std::fputs("kyty_shim_image_write_back_alias: FAILED: could not unmap guest backing\n", stderr);
