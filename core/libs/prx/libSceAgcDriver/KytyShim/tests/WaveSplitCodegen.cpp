@@ -333,6 +333,155 @@ void ComputeDerivatives() {
 	}
 }
 
+std::vector<uint32_t> HelperCallModule(bool helper_reads_wg, bool divergent_wg_write, bool guard_elect_with_result) {
+	std::vector<uint32_t> words {spv::MagicNumber, 0x00010600u, 0u, 0u, 0u};
+	uint32_t              next = 1;
+	const auto put = [&](spv::Op op, std::initializer_list<uint32_t> operands, const char* text = nullptr) {
+		std::vector<uint32_t> packed;
+		if (text != nullptr) {
+			packed.assign(std::strlen(text) / 4u + 1u, 0u);
+			std::memcpy(packed.data(), text, std::strlen(text));
+		}
+		words.push_back(static_cast<uint32_t>((operands.size() + packed.size() + 1u) << spv::WordCountShift) | op);
+		words.insert(words.end(), operands);
+		words.insert(words.end(), packed.begin(), packed.end());
+	};
+	const auto type_void = next++, type_bool = next++, type_u32 = next++, type_f32 = next++,
+	           type_u32_fn = next++, type_void_fn = next++, type_v4u32 = next++, type_v2i32 = next++,
+	           type_img = next++, type_ptr_uc_img = next++, type_ptr_in_u32 = next++,
+	           type_wg_arr = next++, type_ptr_wg_arr = next++, type_ptr_wg_u32 = next++,
+	           type_ssbo_arr = next++, type_ssbo_struct = next++, type_ptr_ssbo_struct = next++,
+	           type_ptr_ssbo_u32 = next++;
+	const auto zero = next++, one = next++, c64 = next++, wg_var = next++, ssbo_var = next++,
+	           img_var = next++, lii_var = next++, scope_sub = next++, c_v2zero = next++;
+	const auto helper_fn = next++, helper_arg = next++, helper_lbl = next++, helper_ptr = next++,
+	           helper_val = next++, helper_img = next++, helper_fetch = next++, helper_ext = next++,
+	           helper_sum = next++;
+	const auto main_fn = next++, entry_lbl = next++, lane_val = next++, cond = next++,
+	           then_lbl = next++, merge_lbl = next++, call_res = next++, wg_ptr = next++,
+	           elec_cond = next++, elec_then = next++, elec_merge = next++, elec_res = next++;
+	put(spv::OpCapability, {spv::CapabilityShader});
+	put(spv::OpCapability, {spv::CapabilityGroupNonUniform});
+	put(spv::OpMemoryModel, {spv::AddressingModelLogical, spv::MemoryModelGLSL450});
+	const size_t ep_header = words.size();
+	put(spv::OpEntryPoint, {spv::ExecutionModelGLCompute, main_fn}, "main");
+	words.insert(words.end(), {lii_var, wg_var, ssbo_var, img_var});
+	words[ep_header] = (words[ep_header] & spv::OpCodeMask) |
+	                   (static_cast<uint32_t>(words.size() - ep_header) << spv::WordCountShift);
+	put(spv::OpExecutionMode, {main_fn, spv::ExecutionModeLocalSize, 64u, 1u, 1u});
+	put(spv::OpDecorate, {lii_var, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex});
+	put(spv::OpDecorate, {type_ssbo_arr, spv::DecorationArrayStride, 4u});
+	put(spv::OpMemberDecorate, {type_ssbo_struct, 0u, spv::DecorationOffset, 0u});
+	put(spv::OpDecorate, {type_ssbo_struct, spv::DecorationBlock});
+	put(spv::OpDecorate, {ssbo_var, spv::DecorationDescriptorSet, 0u});
+	put(spv::OpDecorate, {ssbo_var, spv::DecorationBinding, 0u});
+	put(spv::OpDecorate, {img_var, spv::DecorationDescriptorSet, 0u});
+	put(spv::OpDecorate, {img_var, spv::DecorationBinding, 1u});
+	put(spv::OpTypeVoid, {type_void});
+	put(spv::OpTypeBool, {type_bool});
+	put(spv::OpTypeInt, {type_u32, 32u, 0u});
+	put(spv::OpTypeFloat, {type_f32, 32u});
+	put(spv::OpTypeFunction, {type_u32_fn, type_u32, type_u32});
+	put(spv::OpTypeFunction, {type_void_fn, type_void});
+	put(spv::OpTypeVector, {type_v4u32, type_u32, 4u});
+	put(spv::OpTypeVector, {type_v2i32, type_u32, 2u});
+	put(spv::OpTypeImage, {type_img, type_u32, spv::Dim2D, 0u, 0u, 0u, 1u, spv::ImageFormatUnknown});
+	put(spv::OpTypePointer, {type_ptr_uc_img, spv::StorageClassUniformConstant, type_img});
+	put(spv::OpTypePointer, {type_ptr_in_u32, spv::StorageClassInput, type_u32});
+	put(spv::OpConstant, {type_u32, zero, 0u});
+	put(spv::OpConstant, {type_u32, one, 1u});
+	put(spv::OpConstant, {type_u32, c64, 64u});
+	put(spv::OpConstant, {type_u32, scope_sub, spv::ScopeSubgroup});
+	put(spv::OpConstantComposite, {type_v2i32, c_v2zero, zero, zero});
+	put(spv::OpTypeArray, {type_wg_arr, type_u32, c64});
+	put(spv::OpTypePointer, {type_ptr_wg_arr, spv::StorageClassWorkgroup, type_wg_arr});
+	put(spv::OpTypePointer, {type_ptr_wg_u32, spv::StorageClassWorkgroup, type_u32});
+	put(spv::OpTypeRuntimeArray, {type_ssbo_arr, type_u32});
+	put(spv::OpTypeStruct, {type_ssbo_struct, type_ssbo_arr});
+	put(spv::OpTypePointer, {type_ptr_ssbo_struct, spv::StorageClassStorageBuffer, type_ssbo_struct});
+	put(spv::OpTypePointer, {type_ptr_ssbo_u32, spv::StorageClassStorageBuffer, type_u32});
+	put(spv::OpVariable, {type_ptr_wg_arr, wg_var, spv::StorageClassWorkgroup});
+	put(spv::OpVariable, {type_ptr_ssbo_struct, ssbo_var, spv::StorageClassStorageBuffer});
+	put(spv::OpVariable, {type_ptr_uc_img, img_var, spv::StorageClassUniformConstant});
+	put(spv::OpVariable, {type_ptr_in_u32, lii_var, spv::StorageClassInput});
+	put(spv::OpFunction, {type_u32, helper_fn, spv::FunctionControlDontInlineMask, type_u32_fn});
+	put(spv::OpFunctionParameter, {type_u32, helper_arg});
+	put(spv::OpLabel, {helper_lbl});
+	if (helper_reads_wg) {
+		put(spv::OpAccessChain, {type_ptr_wg_u32, helper_ptr, wg_var, helper_arg});
+		put(spv::OpLoad, {type_u32, helper_val, helper_ptr});
+	} else {
+		put(spv::OpAccessChain, {type_ptr_ssbo_u32, helper_ptr, ssbo_var, zero, helper_arg});
+		put(spv::OpLoad, {type_u32, helper_val, helper_ptr});
+	}
+	put(spv::OpLoad, {type_img, helper_img, img_var});
+	put(spv::OpImageFetch, {type_v4u32, helper_fetch, helper_img, c_v2zero, spv::ImageOperandsLodMask, zero});
+	put(spv::OpCompositeExtract, {type_u32, helper_ext, helper_fetch, 0u});
+	put(spv::OpIAdd, {type_u32, helper_sum, helper_val, helper_ext});
+	put(spv::OpReturnValue, {helper_sum});
+	put(spv::OpFunctionEnd, {});
+	put(spv::OpFunction, {type_void, main_fn, spv::FunctionControlMaskNone, type_void_fn});
+	put(spv::OpLabel, {entry_lbl});
+	put(spv::OpLoad, {type_u32, lane_val, lii_var});
+	if (divergent_wg_write) {
+		put(spv::OpIEqual, {type_bool, cond, lane_val, zero});
+		put(spv::OpSelectionMerge, {merge_lbl, spv::SelectionControlMaskNone});
+		put(spv::OpBranchConditional, {cond, then_lbl, merge_lbl});
+		put(spv::OpLabel, {then_lbl});
+		put(spv::OpFunctionCall, {type_u32, call_res, helper_fn, zero});
+		put(spv::OpAccessChain, {type_ptr_wg_u32, wg_ptr, wg_var, zero});
+		put(spv::OpStore, {wg_ptr, call_res});
+		put(spv::OpBranch, {merge_lbl});
+		put(spv::OpLabel, {merge_lbl});
+	}
+	if (guard_elect_with_result) {
+		put(spv::OpFunctionCall, {type_u32, call_res, helper_fn, zero});
+		put(spv::OpIEqual, {type_bool, elec_cond, call_res, zero});
+		put(spv::OpSelectionMerge, {elec_merge, spv::SelectionControlMaskNone});
+		put(spv::OpBranchConditional, {elec_cond, elec_then, elec_merge});
+		put(spv::OpLabel, {elec_then});
+		put(spv::OpGroupNonUniformElect, {type_bool, elec_res, scope_sub});
+		put(spv::OpBranch, {elec_merge});
+		put(spv::OpLabel, {elec_merge});
+	}
+	put(spv::OpReturn, {});
+	put(spv::OpFunctionEnd, {});
+	words[3] = next;
+	return words;
+}
+
+void HelperCallsInDivergentWorkgroupRegion() {
+	{
+		auto        module = HelperCallModule(false, true, false);
+		std::string messages;
+		Check(Valid(module, messages), "non-workgroup helper in divergent wg write: invalid input: " + messages);
+		std::string refusal;
+		const bool  split = Recompiler::Spirv::SplitWaveAcrossSubgroups(module, refusal);
+		messages.clear();
+		Check(split && Valid(module, messages),
+		      "non-workgroup helper in divergent wg write should split: " + refusal + messages);
+	}
+	{
+		auto        module = HelperCallModule(true, true, false);
+		std::string messages;
+		Check(Valid(module, messages), "workgroup-reading helper in divergent wg write: invalid input: " + messages);
+		std::string refusal;
+		const bool  split = Recompiler::Spirv::SplitWaveAcrossSubgroups(module, refusal);
+		Check(!split && refusal.find("call that may read workgroup memory") != std::string::npos,
+		      "workgroup-reading helper in divergent wg write must refuse, got: " + refusal);
+	}
+	{
+		auto        module = HelperCallModule(false, false, true);
+		std::string messages;
+		Check(Valid(module, messages), "uniform read-only image helper guarding subgroup op: invalid input: " + messages);
+		std::string refusal;
+		const bool  split = Recompiler::Spirv::SplitWaveAcrossSubgroups(module, refusal);
+		messages.clear();
+		Check(split && Valid(module, messages),
+		      "uniform read-only image helper guarding subgroup op should split: " + refusal + messages);
+	}
+}
+
 }
 
 int main() {
@@ -364,6 +513,7 @@ int main() {
 	FirstLaneProfiles();
 	ComputeDerivatives();
 	RegisterRelief();
+	HelperCallsInDivergentWorkgroupRegion();
 	if (g_failures != 0) return 1;
 	std::printf("%s: ok\n", Name);
 	return 0;

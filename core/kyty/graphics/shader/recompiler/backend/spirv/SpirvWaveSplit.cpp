@@ -167,6 +167,7 @@ private:
 	std::vector<uint32_t>                                m_const;
 	std::vector<uint8_t>                                 m_id_flags;
 	std::vector<uint8_t>                                 m_impure;
+	std::vector<uint8_t>                                 m_reads_workgroup;
 	std::vector<uint32_t>                                m_shared_writes;
 	std::vector<uint8_t>                                 m_inst_flags;
 	bool                                                 m_has_last_lane_stores = false;
@@ -708,17 +709,23 @@ private:
 
 	void ComputeImpure() {
 		m_impure.assign(m_functions.size(), 0);
+		m_reads_workgroup.assign(m_functions.size(), 0);
 		for (uint32_t f = 0; f < m_functions.size(); f++) {
 			if (m_functions[f].id < m_orig_bound) m_impure_index[m_functions[f].id] = f;
 		}
+		const auto is_workgroup_ptr = [&](uint32_t ptr) {
+			return LookupU32(m_ptr_class, ValueType(ptr)) == spv::StorageClassWorkgroup ||
+			       LookupU32(m_var_class, Root(ptr)) == spv::StorageClassWorkgroup;
+		};
 		for (bool changed = true; changed;) {
 			changed = false;
 			for (uint32_t f = 0; f < m_functions.size(); f++) {
-				if (m_impure[f] != 0 || f == m_entry_function) continue;
+				if ((m_impure[f] != 0 && m_reads_workgroup[f] != 0) || f == m_entry_function) continue;
 				for (uint32_t i = m_functions[f].begin; i <= m_functions[f].end; i++) {
 					const auto& inst = m_insts[i];
-					bool        bad  = IsImageOp(inst.op) || IsAtomic(inst.op) || IsRayQuery(inst.op) ||
-					           IsSubgroupOp(inst.op);
+					bool        bad  = (IsImageOp(inst.op) && (!IsImageRead(inst.op) || m_writes_images)) ||
+					           IsAtomic(inst.op) || IsRayQuery(inst.op) || IsSubgroupOp(inst.op);
+					bool reads_wg = IsAtomic(inst.op) && is_workgroup_ptr(Word(inst, 0));
 					if (inst.op == spv::OpLoad) {
 						bad = bad || (m_writes_buffers && IsBufferPointer(Word(inst, 0)));
 						const auto root    = Root(Word(inst, 0));
@@ -727,16 +734,25 @@ private:
 						              (storage == spv::StorageClassInput ||
 						               storage == spv::StorageClassWorkgroup ||
 						               (storage == spv::StorageClassPrivate && HasFlag(root, IdFlagStoredPrivate))));
+						reads_wg = reads_wg || is_workgroup_ptr(Word(inst, 0));
+					}
+					if (inst.op == spv::OpCopyMemory || inst.op == spv::OpCopyMemorySized) {
+						reads_wg = reads_wg || is_workgroup_ptr(Word(inst, 0)) || is_workgroup_ptr(Word(inst, 1));
 					}
 					if (inst.op == spv::OpFunctionCall) {
 						const auto callee = LookupU32(m_impure_index, Word(inst, 0));
-						bad = bad || callee == None || m_impure[callee] != 0;
+						bad      = bad || callee == None || m_impure[callee] != 0;
+						reads_wg = reads_wg || callee == None || m_reads_workgroup[callee] != 0;
 					}
-					if (bad) {
+					if (bad && m_impure[f] == 0) {
 						m_impure[f] = 1;
 						changed     = true;
-						break;
 					}
+					if (reads_wg && m_reads_workgroup[f] == 0) {
+						m_reads_workgroup[f] = 1;
+						changed              = true;
+					}
+					if (m_impure[f] != 0 && m_reads_workgroup[f] != 0) break;
 				}
 			}
 		}
@@ -747,6 +763,11 @@ private:
 	bool CallDivergent(const Inst& inst) const {
 		const auto callee = LookupU32(m_impure_index, Word(inst, 0));
 		return callee == None || m_impure[callee] != 0;
+	}
+
+	bool CallReadsWorkgroup(const Inst& inst) const {
+		const auto callee = LookupU32(m_impure_index, Word(inst, 0));
+		return callee == None || m_reads_workgroup[callee] != 0;
 	}
 
 	bool AnyOperandDivergent(const Inst& inst) const {
@@ -1142,7 +1163,7 @@ private:
 			for (const auto inner: Reach(header, header.merge)) {
 				for (uint32_t j = m_blocks[inner].begin; j <= m_blocks[inner].end; j++) {
 					const auto& other = m_insts[j];
-					if (other.op == spv::OpFunctionCall && CallDivergent(other)) {
+					if (other.op == spv::OpFunctionCall && CallReadsWorkgroup(other)) {
 						refusal = "call that may read workgroup memory in a divergent region that writes it";
 						return false;
 					}

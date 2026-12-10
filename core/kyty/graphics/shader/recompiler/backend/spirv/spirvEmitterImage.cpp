@@ -1460,7 +1460,6 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, uint
 			return EmitterState::ImageHeapHelperKey {
 			    .root_resource   = mem.resource,
 			    .is_sample       = false,
-			    .marked          = !IsDirectHeapImage(state, image) && state.split_hints == nullptr,
 			    .dmask           = mem.dmask,
 			    .data_dwords     = mem.data_dwords,
 			    .data_bits       = mem.data_bits,
@@ -1505,7 +1504,6 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, uint
 		return EmitterState::ImageHeapHelperKey {
 		    .root_resource   = mem.resource,
 		    .is_sample       = true,
-		    .marked          = !IsDirectHeapImage(state, image) && state.split_hints == nullptr,
 		    .sampler_dynamic = false,
 		    .sampler_float   = sampler_float,
 		    .sampler_int     = sampler_int,
@@ -1544,7 +1542,9 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, uint
 			const auto function = state.builder.AllocateId();
 			state.image_heap_helpers.emplace(key, function);
 			const auto signature = state.builder.Type(spv::OpTypeFunction, u4, u32, coord_type, lod_type);
-			const auto control = count >= 8u ? spv::FunctionControlDontInlineMask : spv::FunctionControlMaskNone;
+			const auto control = (count >= 8u || !state.program.inlined_call_entries.empty())
+			                         ? spv::FunctionControlDontInlineMask
+			                         : spv::FunctionControlMaskNone;
 			state.builder.AddName(function, key.is_sample ? "sample_image_heap" : "fetch_image_heap");
 			state.builder.AddFunction(spv::OpFunction, u4, function, control, signature);
 			const auto entry = state.builder.AllocateId();
@@ -1554,7 +1554,6 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, uint
 			state.builder.AddFunction(spv::OpFunctionParameter, coord_type, coord_arg);
 			state.builder.AddFunction(spv::OpFunctionParameter, lod_type, lod_arg);
 			EmitLabel(state, state.builder.AllocateId());
-			if (key.marked) EmitHeapRead(state, entry);
 			const auto element = Binary(state, spv::OpBitwiseAnd, u32, entry,
 			                            ConstantU32(state, (1u << IR::ImageHeapKindShift) - 1u));
 			const auto kind_index = Binary(state, spv::OpShiftRightLogical, u32, entry,
@@ -1706,7 +1705,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				            found != state.image_heap_helpers.end()) {
 					        bool marked = true;
 					        const auto entry = ImageHeapEntry(ctx, inst, image, 0u, marked);
-					        if (marked && state.split_hints != nullptr) EmitHeapRead(state, entry);
+					        if (marked) EmitHeapRead(state, entry);
 					        const auto& first = state.program.info.images[image.indirect_resources[1u]];
 					        const auto coord = CoordU32(ctx, mem, *address, first.dimension);
 					        const auto lod = LodU32(ctx, mem, *address, mem.image_dimension);
@@ -1716,7 +1715,9 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					        return res;
 				        }
 			        }
-			        const bool same_dim = image.paired_view == IR::ImageResource::NoIndirectImage &&
+			        const bool same_dim = image.indirect_root == mem.resource &&
+			                              image.indirect_resources.size() > 1u &&
+			                              image.paired_view == IR::ImageResource::NoIndirectImage &&
 			                              std::ranges::all_of(image.indirect_resources, [&](uint32_t r) {
 				        return state.program.info.images[r].dimension == image.dimension;
 			        });
@@ -1947,7 +1948,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			if (const auto found = state.image_heap_helpers.find(*hkey); found != state.image_heap_helpers.end()) {
 				bool marked = true;
 				const auto entry = ImageHeapEntry(ctx, inst, image, 0u, marked);
-				if (marked && state.split_hints != nullptr) EmitHeapRead(state, entry);
+				if (marked) EmitHeapRead(state, entry);
 				const auto& first = state.program.info.images[image.indirect_resources[1u]];
 				const auto coord = CoordF32(ctx, mem, *address, layout.coord,
 				                            ImageDimensionInfoFor(first.dimension).coordinate_components,
@@ -1960,7 +1961,9 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			}
 		}
 		const auto samplers = LoadImageSamplers(ctx, inst);
-		const bool same_sample_coord = image.paired_view == IR::ImageResource::NoIndirectImage &&
+		const bool same_sample_coord = image.indirect_root == mem.resource &&
+		                               image.indirect_resources.size() > 1u &&
+		                               image.paired_view == IR::ImageResource::NoIndirectImage &&
 		                               !HasFlag(mem, Decoder::ImageSampleFlagDerivative) &&
 		                               !(image.heap && image.indirect_resources.size() > 1u &&
 		                                 PairedCubeHeap(state, image,

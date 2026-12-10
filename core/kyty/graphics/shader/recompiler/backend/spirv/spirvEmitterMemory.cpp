@@ -2336,12 +2336,14 @@ uint32_t RuntimeFormattedInBounds(ValueEmitContext& ctx, const IR::Inst& inst, c
 
 constexpr uint32_t LiveFormatCount = static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
 
-void PopulateLiveFormatOutputs(EmitterState& state, uint32_t binding, EmitterState::LiveFormat& live) {
+void PopulateLiveFormatOutputs(EmitterState& state, uint32_t binding, EmitterState::LiveFormat& live,
+                               uint32_t output_count = 4u) {
 	const auto u32 = TypeU32(state);
 	const auto u4 = TypeU32Vector(state, 4);
 	const auto b = TypeBool(state);
 	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
-	for (uint32_t output = 0; output < 4u; ++output) {
+	const auto outputs = std::min(output_count, 4u);
+	for (uint32_t output = 0; output < outputs; ++output) {
 		const auto selector = EmitBitFieldUExtract(state, state.memory_formats[binding], constant(output * 3u), constant(3u));
 		const auto component = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selector, constant(4)), live.count);
 		live.offset[output] = Binary(state, spv::OpIMul, u32, component, live.step);
@@ -2368,7 +2370,8 @@ void PopulateLiveFormatOutputs(EmitterState& state, uint32_t binding, EmitterSta
 	}
 }
 
-EmitterState::LiveFormat LiveFormatFieldsForBinding(EmitterState& state, uint32_t binding) {
+EmitterState::LiveFormat LiveFormatFieldsForBinding(EmitterState& state, uint32_t binding,
+                                                      uint32_t output_count = 4u) {
 	EmitterState::LiveFormat live;
 	live.format   = EmitBitFieldUExtract(state, state.memory_formats[binding], ConstantU32(state, 12), ConstantU32(state, 7));
 	live.geometry = RuntimeFormatGeometry(state, live.format);
@@ -2390,8 +2393,8 @@ EmitterState::LiveFormat LiveFormatFieldsForBinding(EmitterState& state, uint32_
 	live.is_uint = Binary(state, spv::OpIEqual, b, kind, constant(1u));
 	live.is_sint = Binary(state, spv::OpIEqual, b, kind, constant(2u));
 	live.integer = Binary(state, spv::OpLogicalOr, b, live.is_uint, live.is_sint);
-	if (state.live_format_table != 0u) {
-		PopulateLiveFormatOutputs(state, binding, live);
+	if (state.live_format_table != 0u && output_count != 0u) {
+		PopulateLiveFormatOutputs(state, binding, live, output_count);
 	}
 	return live;
 }
@@ -3560,8 +3563,11 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		const auto name = std::string(key.is_store ? "store_live_formatted_b" : "load_live_formatted_b") +
 		                  std::to_string(binding) + "_" + std::to_string(key.data_bits) + "x" +
 		                  std::to_string(key.components) + (key.lane_half != 0u ? "_h1" : "");
+		const auto control = (count >= 8u || !state.program.inlined_call_entries.empty())
+		                         ? spv::FunctionControlDontInlineMask
+		                         : spv::FunctionControlMaskNone;
 		state.builder.AddName(function, name.c_str());
-		state.builder.AddFunction(spv::OpFunction, result_type, function, spv::FunctionControlDontInlineMask, signature);
+		state.builder.AddFunction(spv::OpFunction, result_type, function, control, signature);
 		const auto index = state.builder.AllocateId();
 		const auto voffset = state.builder.AllocateId();
 		const auto soffset = state.builder.AllocateId();
@@ -3584,61 +3590,68 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		state.memory_formats.assign(size, 0u);
 		state.live_formats.assign(size, {});
 
-		state.memory_formats[binding] =
-		    EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() + binding);
-		if (IR::HasRuntimeStride(buffer.packed_stride)) {
-			const auto word = EmitShaderDataDwordLoad(state, state.program.bindings.StrideDword() + binding);
-			state.memory_strides[binding] = Binary(state, spv::OpBitwiseAnd, u32, word,
-			                                       ConstantU32(state, IR::BufferStrideMask));
-			if ((buffer.packed_stride & (1u << 14u)) == 0u &&
-			    buffer.source < state.program.descriptor_sources.size() &&
-			    !state.program.descriptor_sources[buffer.source].indirect_descriptor) {
-				const auto flag = [&](uint32_t mask, spv::Op compare) {
-					const auto value = Binary(state, spv::OpBitwiseAnd, u32, word, ConstantU32(state, mask));
-					return Binary(state, compare, boolean, value, ConstantU32(state, 0u));
-				};
-				auto& bounds = state.memory_bounds[binding];
-				bounds.structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
-				if ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u) {
-					bounds.swizzle = flag(1u << 14u, spv::OpINotEqual);
-					if (state.program.stage == ShaderType::Compute) bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
-					bounds.index_stride = EmitBitFieldUExtract(state, word, ConstantU32(state, 16), ConstantU32(state, 2));
-				}
-				const auto raw = Binary(state, spv::OpBitwiseAnd, u32, word,
-				                        ConstantU32(state, IR::ExactBufferBounds | IR::BufferStrideMask));
-				bounds.raw = Binary(state, spv::OpIEqual, boolean, raw, ConstantU32(state, IR::ExactBufferBounds));
-				if (state.profile.robust_buffer_access) bounds.relaxed = flag(IR::ExactBufferBounds, spv::OpIEqual);
-			}
-		}
-		const auto offset_word = EmitShaderDataDwordLoad(state, state.program.bindings.memory_offset_dword + binding / 4u);
-		state.memory_byte_offsets[binding] = EmitNative<spv::OpBitFieldUExtract, IR::Type::U32>(
-		    state, offset_word, ConstantU32(state, (binding & 3u) * 8u), ConstantU32(state, 8u));
-		state.memory_byte_sizes[binding] =
-		    EmitShaderDataDwordLoad(state, state.program.bindings.MemorySizeDword() + binding);
-		state.live_formats[binding] = LiveFormatFieldsForBinding(state, binding);
-		state.builder.BeginFunctionPrologue();
-
-		IR::MemoryInfo mem {};
-		mem.kind            = IR::ResourceKind::Buffer;
-		mem.resource        = key.resource;
-		mem.formatted       = true;
-		mem.typed           = false;
-		mem.data_bits       = key.data_bits;
-		mem.component_count = key.component_count;
-		mem.coherent        = key.coherent;
-		mem.idxen           = key.idxen;
-		mem.offen           = key.offen;
-		mem.offset          = 0u;
-		const auto resource = PrepareMemoryResourceAccess(state, mem);
 		const BufferAddressArgs addr_args {index, voffset, soffset, inst_offset};
+		const auto prepare = [&]() {
+			state.memory_formats[binding] =
+			    EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() + binding);
+			if (IR::HasRuntimeStride(buffer.packed_stride)) {
+				const auto word = EmitShaderDataDwordLoad(state, state.program.bindings.StrideDword() + binding);
+				state.memory_strides[binding] = Binary(state, spv::OpBitwiseAnd, u32, word,
+				                                       ConstantU32(state, IR::BufferStrideMask));
+				if ((buffer.packed_stride & (1u << 14u)) == 0u &&
+				    buffer.source < state.program.descriptor_sources.size() &&
+				    !state.program.descriptor_sources[buffer.source].indirect_descriptor) {
+					const auto flag = [&](uint32_t mask, spv::Op compare) {
+						const auto value = Binary(state, spv::OpBitwiseAnd, u32, word, ConstantU32(state, mask));
+						return Binary(state, compare, boolean, value, ConstantU32(state, 0u));
+					};
+					auto& bounds = state.memory_bounds[binding];
+					bounds.structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
+					if ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u) {
+						bounds.swizzle = flag(1u << 14u, spv::OpINotEqual);
+						if (state.program.stage == ShaderType::Compute) bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
+						bounds.index_stride = EmitBitFieldUExtract(state, word, ConstantU32(state, 16), ConstantU32(state, 2));
+					}
+					const auto raw = Binary(state, spv::OpBitwiseAnd, u32, word,
+					                        ConstantU32(state, IR::ExactBufferBounds | IR::BufferStrideMask));
+					bounds.raw = Binary(state, spv::OpIEqual, boolean, raw, ConstantU32(state, IR::ExactBufferBounds));
+					if (state.profile.robust_buffer_access) bounds.relaxed = flag(IR::ExactBufferBounds, spv::OpIEqual);
+				}
+			}
+			const auto offset_word = EmitShaderDataDwordLoad(state, state.program.bindings.memory_offset_dword + binding / 4u);
+			state.memory_byte_offsets[binding] = EmitNative<spv::OpBitFieldUExtract, IR::Type::U32>(
+			    state, offset_word, ConstantU32(state, (binding & 3u) * 8u), ConstantU32(state, 8u));
+			state.memory_byte_sizes[binding] =
+			    EmitShaderDataDwordLoad(state, state.program.bindings.MemorySizeDword() + binding);
+			const auto output_count = key.is_store ? 0u : (key.data_bits == 16u ? key.component_count : key.components);
+			state.live_formats[binding] = LiveFormatFieldsForBinding(state, binding, output_count);
+			state.builder.BeginFunctionPrologue();
+
+			IR::MemoryInfo mem {};
+			mem.kind            = IR::ResourceKind::Buffer;
+			mem.resource        = key.resource;
+			mem.formatted       = true;
+			mem.typed           = false;
+			mem.data_bits       = key.data_bits;
+			mem.component_count = key.component_count;
+			mem.coherent        = key.coherent;
+			mem.idxen           = key.idxen;
+			mem.offen           = key.offen;
+			mem.offset          = 0u;
+			return std::pair {mem, PrepareMemoryResourceAccess(state, mem)};
+		};
 		if (key.is_store) {
 			EmitIfCondition(state, active, [&]() {
+				const auto [mem, resource] = prepare();
+				if (resource.object_pointer == 0u) return;
 				StoreLiveFormatted(ctx, dummy_inst, mem, resource, data, key.components, addr_args);
 			});
 			state.builder.AddFunction(spv::OpReturn);
 		} else {
 			const auto result = EmitValueOrDefaultIfCondition(
 			    state, active, result_type, ConstantU32CompositeZero(state, key.components), [&]() {
+				    const auto [mem, resource] = prepare();
+				    if (resource.object_pointer == 0u) return ConstantU32CompositeZero(state, key.components);
 				    return LoadLiveFormatted(ctx, dummy_inst, mem, resource, key.components, addr_args);
 			    });
 			state.builder.AddFunction(spv::OpReturnValue, result);
@@ -3660,6 +3673,7 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	bool need_live_format = false;
 	bool need_indirect_format = state.program.info.ray_query;
 	bool need_runtime_element = false;
+	bool outline_live_format = false;
 	std::map<EmitterState::LiveFormatHelperKey, uint32_t> live_format_counts;
 	if (state.program.table_mode) {
 		const auto& buffers = state.program.info.buffers;
@@ -3692,7 +3706,7 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			if (access == IR::BufferAccess::Read || access == IR::BufferAccess::Write) {
 				if (auto key = LiveFormatKeyFor(state, memory, components, access == IR::BufferAccess::Write)) {
 					if (++live_format_counts[*key] >= 2u) {
-						state.outline_live_format = true;
+						outline_live_format = true;
 					}
 					if (LiveFormatUsesLaneHalf(state, memory.resource)) {
 						key->lane_half = 1u;
@@ -3735,7 +3749,7 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	if (need_runtime_element || state.indirect_format_function != 0u) {
 		DefineFormattedElementDecoder(state, static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u);
 	}
-	if (state.outline_live_format) {
+	if (outline_live_format) {
 		EmitLiveFormatHelpers(ctx, live_format_counts);
 	}
 	for (const auto* block: state.program.blocks) {

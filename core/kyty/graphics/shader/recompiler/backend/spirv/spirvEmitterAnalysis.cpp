@@ -206,15 +206,18 @@ uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint
 
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
                              uint32_t array_index) {
-	const auto image = LoadUniformImageDescriptor(state, resource, mip, array_index);
-	if (array_index != 0u) {
-		const auto& resource_info = state.program.info.images[resource];
-		const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
-		DecorateNonUniformDescriptor(state, image,
-		    IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
-		        ? spv::CapabilityStorageImageArrayNonUniformIndexing
-		        : spv::CapabilitySampledImageArrayNonUniformIndexing);
-	}
+	if (array_index == 0u) return LoadUniformImageDescriptor(state, resource, mip, 0u);
+	const auto  pointer       = ImageDescriptorPointer(state, resource, mip, array_index);
+	const auto  image         = state.builder.AllocateId();
+	const auto& resource_info = state.program.info.images[resource];
+	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
+	const auto  capability    = IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
+	                                ? spv::CapabilityStorageImageArrayNonUniformIndexing
+	                                : spv::CapabilitySampledImageArrayNonUniformIndexing;
+	DecorateNonUniformDescriptor(state, pointer, capability);
+	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind, true).type,
+	                          image, pointer);
+	DecorateNonUniformDescriptor(state, image, capability);
 	return image;
 }
 
@@ -227,6 +230,8 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	    state, state.sampler_pointer_type, state.sampler_variable,
 	    array_index == 0u ? ConstantU32(state, sampler) : array_index,
 	    IR::DescriptorBindingKind::Samplers, sampler, "sampler descriptor array was not emitted");
+	if (array_index != 0u)
+		DecorateNonUniformDescriptor(state, pointer, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	const auto sampler_id = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, state.sampler_type, sampler_id, pointer);
 	if (array_index != 0u)
