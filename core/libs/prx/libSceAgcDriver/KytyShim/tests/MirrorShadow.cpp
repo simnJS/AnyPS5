@@ -333,7 +333,7 @@ VkResult VKAPI_CALL RefuseOneBank(VkDevice device, const VkBufferCreateInfo* inf
 	return g_create_buffer(device, info, allocator, buffer);
 }
 
-int SplitBuffers() {
+int SplitBuffers(bool request_base) {
 	Device      gpu;
 	std::string why;
 	if (!Open(gpu, true, why, true)) {
@@ -373,6 +373,11 @@ int SplitBuffers() {
 	const std::array sizes {capacity};
 	GuestMirror mirror(graphics, sizes, 0, capacity, chunk);
 	Require(mirror.Size() == capacity, "the mirror allocates both compliant sparse buffers");
+	if (request_base) {
+		static_cast<void>(mirror.DeviceAddress());
+		std::fprintf(stderr, "%s: FAILED: a split mirror returned a single device address\n", Name);
+		return 1;
+	}
 	Require(mirror.MapWindows(0, reservation, true), "a window reservation can span two buffers");
 	Require(mirror.Offset(chunk - 1) == chunk - 1 && mirror.Offset(chunk) == chunk &&
 	            mirror.Offset(reservation - 1) == reservation - 1,
@@ -748,7 +753,8 @@ int Teardown() {
 }
 
 int main(int argc, char** argv) {
-	if (argc > 1 && std::strcmp(argv[1], "split-buffers") == 0) return SplitBuffers();
+	if (argc > 1 && std::strcmp(argv[1], "split-buffers") == 0) return SplitBuffers(false);
+	if (argc > 1 && std::strcmp(argv[1], "split-base-address") == 0) return SplitBuffers(true);
 	if (argc > 1 && std::strcmp(argv[1], "teardown") == 0) {
 		const int result = Teardown();
 		if (g_failures != 0) {
