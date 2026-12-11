@@ -28,6 +28,7 @@ class CommandBuffer;
 struct GraphicContext;
 class RenderContext;
 class RenderExecutor;
+class StreamBuffer;
 struct ImageHeapTestAccess;
 
 class ImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
@@ -349,15 +350,27 @@ private:
 		std::vector<std::unique_ptr<View>>         views;
 	};
 
+	struct StreamSlice {
+		StreamBuffer*     buffer = nullptr;
+		uint8_t*          mapped = nullptr;
+		uint64_t          offset = 0;
+		uint64_t          size   = 0;
+		uint64_t          lap    = 0;
+		uint64_t          tick   = 0;
+		vk::DeviceAddress addr   = 0;
+		size_t            slots  = 0;
+	};
+
 	struct List {
-		Shape*                  shape = nullptr;
-		std::vector<uint32_t>   slots;
-		std::vector<uint32_t>   uses;
-		std::unique_ptr<Buffer> buffer;
-		size_t                  dirty_begin = 0;
-		size_t                  dirty_end   = 0;
-		size_t                  order       = 0;
-		uint64_t                draw        = 0;
+		Shape*                   shape = nullptr;
+		std::vector<uint32_t>    slots;
+		std::vector<uint32_t>    uses;
+		std::unique_ptr<Buffer>  buffer;
+		std::vector<StreamSlice> stream_slices;
+		size_t                   dirty_begin = 0;
+		size_t                   dirty_end   = 0;
+		size_t                   order       = 0;
+		uint64_t                 draw        = 0;
 	};
 
 	struct ListCopy {
@@ -486,6 +499,7 @@ private:
 	void     Link(List& list, size_t slot, uint32_t entry);
 	void     Unlink(List& list, size_t slot, uint32_t entry);
 	void     UploadLists(CommandBuffer& buffer);
+	void     RetireListStreams(CommandScheduler& scheduler);
 	void     Release(uint32_t entry);
 	void     Retire();
 	void     Mark(uint32_t index, State state);
@@ -636,6 +650,9 @@ private:
 	std::vector<uint8_t>                                                m_bytes;
 	std::deque<Ring>                                                    m_rings;
 	std::vector<std::unique_ptr<Buffer>>                                m_free_rings;
+	std::unique_ptr<StreamBuffer>                                       m_list_stream;
+	std::vector<std::unique_ptr<StreamBuffer>>                          m_retired_list_streams;
+	uint64_t                                                            m_list_stream_bytes = 4ull * 1024ull * 1024ull;
 	std::unique_ptr<Buffer>                                             m_buckets;
 	std::unique_ptr<Buffer>                                             m_used;
 	std::unique_ptr<Buffer>                                             m_null_slots;
