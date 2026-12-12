@@ -877,6 +877,23 @@ int Report(const char* failure) {
 	return 1;
 }
 
+const char* CheckSplitBufferBounds(GraphicContext& graphics, CommandScheduler& scheduler) {
+	constexpr auto bank = GuestMirror::WindowSize;
+	const std::array sizes {2 * bank};
+	GuestMirror mirror(graphics, sizes, 0, sizes.front(), bank);
+	if (mirror.Size() != sizes.front() || !mirror.MapWindows(0, sizes.front(), true)) {
+		return "could not map two windows of a split mirror";
+	}
+	const auto left = mirror.Storage(0);
+	const auto right = mirror.Storage(bank);
+	if (!left.buffer || !right.buffer || left.buffer == right.buffer) return "the mirror did not split";
+	const Buffer first(graphics, scheduler, 0, bank, MirrorWindow {left.buffer, left.address, 0, &mirror});
+	const Buffer second(graphics, scheduler, bank, bank, MirrorWindow {right.buffer, right.address, bank, &mirror});
+	if (!first.IsInBounds(bank - Page, Page) || !second.IsInBounds(bank, Page)) return "a buffer rejected its own page";
+	if (first.IsInBounds(bank, Page) || second.IsInBounds(bank - Page, Page)) return "a buffer accepted another buffer's page";
+	return nullptr;
+}
+
 const char* CheckReadViewKeepsMirrorInUse(RenderContext& renderer, uint64_t address) {
 	namespace IR = ShaderRecompiler::IR;
 	auto& executor = renderer.GetRenderExecutor();
@@ -922,6 +939,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	const auto first = BlockAt(address, 0);
 	(void)buffers.ObtainRange(first, Block, false, false);
 	int failures = Report(buffers.IsRegionCpuDirty(first, Block) ? "a buffer read did not leave its pages clean" : nullptr);
+	if (failures == 0) {
+		failures += Report(CheckSplitBufferBounds(graphics, scheduler));
+	}
 	if (failures == 0) {
 		failures += Report(CheckReadViewKeepsMirrorInUse(renderer, first));
 	}
