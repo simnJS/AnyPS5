@@ -55,6 +55,19 @@ std::mutex                 g_recycled_mutex;
 std::vector<RecycledImage> g_recycled;
 uint64_t                   g_recycled_bytes = 0;
 
+enum class TextureSpill : uint8_t { Linear, Mips, Layers, Flags, Format, Alloc, None };
+constexpr std::array TextureSpillNames {"linear", "mips", "layers", "flags", "format/query", "alloc"};
+std::array<std::atomic<uint64_t>, TextureSpillNames.size()> g_texture_spill_count {};
+std::array<std::atomic<uint64_t>, TextureSpillNames.size()> g_texture_spill_bytes {};
+
+void LogTextureSpills() {
+	for (size_t i = 0; i < TextureSpillNames.size(); ++i) {
+		std::fprintf(stderr, "[kyty-texture-spill] reason=%s count=%" PRIu64 " bytes=%" PRIu64 "\n",
+		             TextureSpillNames[i], g_texture_spill_count[i].load(std::memory_order_relaxed),
+		             g_texture_spill_bytes[i].load(std::memory_order_relaxed));
+	}
+}
+
 bool Recyclable(const vk::ImageCreateInfo& create) {
 	return create.pNext == nullptr && create.tiling == vk::ImageTiling::eOptimal &&
 	       create.sharingMode == vk::SharingMode::eExclusive &&
@@ -291,6 +304,8 @@ void GraphicContext::DestroyAllocator() {
 		return;
 	}
 	DestroyRecycledImages(allocator);
+	if (std::any_of(g_texture_spill_count.begin(), g_texture_spill_count.end(),
+	                [](const auto& count) { return count.load(std::memory_order_relaxed) != 0; })) LogTextureSpills();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 	if (spill_allocator != nullptr) {
@@ -568,11 +583,50 @@ static LocalImageSpillPlan LocalImageSpillTypes(const GraphicContext& graphics,
 }
 #endif
 
+static TextureSpill TryLinearTextureSpill(const GraphicContext& graphics, const vk::ImageCreateInfo& image_info,
+                                   uint32_t types, float priority, VulkanImage& image, VkImage& native_image,
+                                   VmaAllocationInfo& info) {
+#if defined(_WIN32)
+	const auto& device = graphics.GetPhysicalDeviceProperties();
+	if (device.vendorID != 0x10de || device.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) return TextureSpill::None;
+	if (image_info.pNext != nullptr || image_info.tiling != vk::ImageTiling::eOptimal ||
+	    (image_info.flags & vk::ImageCreateFlagBits::eBlockTexelViewCompatible) ||
+	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled)) return TextureSpill::Flags;
+	auto linear = image_info;
+	linear.tiling = vk::ImageTiling::eLinear;
+	vk::ImageFormatProperties properties {};
+	if (graphics.GetImageFormatProperties(linear.format, linear.imageType, linear.tiling, linear.usage,
+	                                      linear.flags, &properties) != vk::Result::eSuccess) return TextureSpill::Format;
+	if (linear.mipLevels > properties.maxMipLevels) return TextureSpill::Mips;
+	if (linear.arrayLayers > properties.maxArrayLayers) return TextureSpill::Layers;
+	if (linear.extent.width > properties.maxExtent.width || linear.extent.height > properties.maxExtent.height ||
+	    linear.extent.depth > properties.maxExtent.depth || !(properties.sampleCounts & linear.samples)) return TextureSpill::Format;
+	VmaAllocationCreateInfo allocation {};
+	allocation.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+	allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+	allocation.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+	allocation.memoryTypeBits = types;
+	allocation.priority = priority;
+	if (types == 0 || vmaCreateImage(graphics.spill_allocator, linear, &allocation, &native_image,
+	                               &image.allocation, &info) != VK_SUCCESS) return TextureSpill::Alloc;
+	image.tiling = linear.tiling;
+	static std::atomic<uint32_t> reported {0};
+	if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+		std::fprintf(stderr, "[kyty-image-alloc] linear host spill type=%u bytes=%" PRIu64 " extent=%ux%u\n",
+		             info.memoryType, uint64_t {info.size}, linear.extent.width, linear.extent.height);
+	}
+	return TextureSpill::Linear;
+#else
+	return TextureSpill::None;
+#endif
+}
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  ImageAllocation allocation) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 	image.spilled = false;
+	image.tiling = image_info.tiling;
 
 	const bool heap_texture = allocation == ImageAllocation::HeapTexture;
 	const auto category = (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)
@@ -606,6 +660,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	}
 	if (native_image == VK_NULL_HANDLE) {
 		VmaAllocationInfo info {};
+		TextureSpill spill_reason = TextureSpill::None;
 		const auto* create = static_cast<const vk::ImageCreateInfo::NativeType*>(image_info);
 		auto result = vk::Result::eErrorOutOfDeviceMemory;
 		VkResult pressure_spill_result = VK_RESULT_MAX_ENUM;
@@ -631,8 +686,11 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = pressure_spill_types;
 			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
-			pressure_spill_result =
-			    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
+			spill_reason = TryLinearTextureSpill(*this, image_info, pressure_spill_types,
+			                                    spill_info.priority, image, native_image, info);
+			pressure_spill_result = spill_reason == TextureSpill::Linear ? VK_SUCCESS
+			                            : vmaCreateImage(spill_allocator, create, &spill_info, &native_image,
+			                                             &image.allocation, &info);
 			result = static_cast<vk::Result>(pressure_spill_result);
 			image.spilled = result == vk::Result::eSuccess;
 		}
@@ -654,8 +712,11 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			spill_info.memoryTypeBits = host_fallback_types;
 			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
 			if (host_fallback_types != 0) {
-				host_fallback_result =
-				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
+				if (texture) spill_reason = TryLinearTextureSpill(*this, image_info, host_fallback_types,
+				                                               spill_info.priority, image, native_image, info);
+				host_fallback_result = spill_reason == TextureSpill::Linear ? VK_SUCCESS
+				                           : vmaCreateImage(spill_allocator, create, &spill_info, &native_image,
+				                                            &image.allocation, &info);
 				result = static_cast<vk::Result>(host_fallback_result);
 			}
 			if (host_fallback_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
@@ -746,6 +807,12 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			return false;
 		}
 		image.charge.Add(category, IsLocalMemoryType(info.memoryType), info.size);
+		if (image.spilled && spill_reason != TextureSpill::None) {
+			const auto reason = static_cast<size_t>(spill_reason);
+			g_texture_spill_bytes[reason].fetch_add(info.size, std::memory_order_relaxed);
+			const auto count = g_texture_spill_count[reason].fetch_add(1, std::memory_order_relaxed) + 1;
+			if (count <= 4 || count % 128 == 0) LogTextureSpills();
+		}
 	}
 	image.image = native_image;
 
@@ -776,7 +843,7 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	create.mipLevels     = image.mip_levels;
 	create.arrayLayers   = image.layers;
 	create.samples       = static_cast<vk::SampleCountFlagBits>(image.samples);
-	create.tiling        = vk::ImageTiling::eOptimal;
+	create.tiling        = image.tiling;
 	create.usage         = image.usage;
 	create.sharingMode   = vk::SharingMode::eExclusive;
 	create.initialLayout = vk::ImageLayout::eUndefined;

@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -29,6 +30,7 @@ struct MirrorEviction {
 		uint64_t target  = 0;
 		int64_t  taken   = 0;
 		uint64_t spilled = 0;
+		uint64_t ceiling = 0;
 	};
 
 	struct Candidate {
@@ -54,6 +56,10 @@ struct MirrorEviction {
 	[[nodiscard]] static constexpr uint64_t Over(uint64_t usage, uint64_t target) noexcept {
 		if (target == 0 || usage + Margin <= target) return 0;
 		return usage + Margin - target;
+	}
+
+	[[nodiscard]] static constexpr bool Urgent(uint64_t usage, uint64_t ceiling) noexcept {
+		return ceiling != 0 && usage + Margin > ceiling;
 	}
 
 	template <typename Bound, typename Device, typename Host>
@@ -228,7 +234,36 @@ struct MirrorEviction {
 				trace({}, {});
 				return m_chosen;
 			}
-			Locate(m_candidates, settle, chunk_of);
+			bool settled = true;
+			if constexpr (std::is_same_v<std::invoke_result_t<Settle&>, bool>) {
+				settled = settle();
+			} else {
+				settle();
+			}
+			if (!settled) {
+				if (over == 0 || block_bytes == 0) {
+					trace({}, {});
+					return m_chosen;
+				}
+				std::erase_if(m_candidates, [](const Candidate& candidate) { return candidate.host; });
+				if (m_candidates.empty()) {
+					trace({}, {});
+					return m_chosen;
+				}
+				const auto bytes = std::min(over, MaxBytes);
+				const auto count = std::min<uint64_t>((bytes + block_bytes - 1) / block_bytes, m_candidates.size());
+				std::partial_sort(m_candidates.begin(), m_candidates.begin() + static_cast<std::ptrdiff_t>(count),
+				                  m_candidates.end(), [](const Candidate& a, const Candidate& b) {
+					                  if (a.device != b.device) return !a.device;
+					                  if (a.age != b.age) return a.age < b.age;
+					                  return a.block < b.block;
+				                  });
+				for (uint64_t index = 0; index < count; index++) m_chosen.push_back(m_candidates[index].block);
+				std::sort(m_chosen.begin(), m_chosen.end());
+				trace({}, {});
+				return m_chosen;
+			}
+			for (auto& candidate: m_candidates) candidate.chunk = chunk_of(candidate.block);
 			m_chunks.clear();
 			chunks(m_chunks);
 			trace(m_candidates, m_chunks);
@@ -263,45 +298,67 @@ struct MirrorEviction {
 			return Stamp(now_ns - m_epoch);
 		}
 
-		void Fold(uint32_t stamp) noexcept { m_folds[m_count++ % YoungFolds] = stamp; }
+		void Fold(uint32_t stamp) noexcept {
+			m_folds[m_count++ % YoungFolds] = stamp;
+			m_frame_recent                  = stamp;
+			m_latest                        = stamp;
+		}
+
+		void FoldTime(uint32_t stamp) noexcept {
+			m_folds[m_count++ % YoungFolds] = stamp;
+			m_latest                        = stamp;
+		}
 
 		[[nodiscard]] uint32_t Cutoff(uint32_t now) const noexcept {
 			if (m_count < YoungFolds) return 0;
 			return std::min(OlderThan(now), m_folds[m_count % YoungFolds]);
 		}
 
-		[[nodiscard]] uint32_t Recent() const noexcept { return m_count == 0 ? 0u : m_folds[(m_count - 1) % YoungFolds]; }
+		[[nodiscard]] uint32_t Recent() const noexcept {
+			return m_count == 0 ? 0u : std::max(m_frame_recent, Cutoff(m_latest));
+		}
 
 		void NoteFresh(uint64_t bytes) noexcept { m_fresh += bytes; }
 
 		[[nodiscard]] bool Pressured() const noexcept { return m_pressured; }
 
+		[[nodiscard]] bool Urgent() const noexcept { return m_urgent; }
+
 		[[nodiscard]] bool Due(int64_t now_ns) const noexcept {
 			const auto since = now_ns - m_check;
-			return since >= CheckNs || (m_pressured && m_fresh >= RushBytes && since >= RushNs);
+			return since >= CheckNs || ((m_urgent || m_fresh >= RushBytes) && since >= RushNs);
 		}
 
 		template <typename Sample, typename Pick, typename Evict>
-		uint64_t Run(int64_t now_ns, Sample&& sample, Pick&& pick, Evict&& evict) {
-			if (!Due(now_ns)) return 0;
+		uint64_t Run(int64_t now_ns, Sample&& sample, Pick&& pick, Evict&& evict, bool force = false, uint64_t floor_over = 0) {
+			if (!force && !Due(now_ns)) return 0;
 			m_check = now_ns;
 			m_fresh = 0;
 			const Memory memory = sample();
-			const auto   over   = Over(memory.usage, memory.target);
+			auto         over   = Over(memory.usage, memory.target);
 			m_pressured         = over != 0;
+			m_urgent            = m_pressured && MirrorEviction::Urgent(memory.usage, memory.ceiling);
+			if (floor_over > over) {
+				over        = floor_over;
+				m_pressured = true;
+				m_urgent    = true;
+			}
 			if (over == 0 && memory.spilled == 0) return 0;
-			const auto cutoff = Cutoff(StampAt(now_ns));
+			const auto cutoff = m_urgent ? Recent() : Cutoff(StampAt(now_ns));
 			if (cutoff == 0) return 0;
 			return evict(pick(over, cutoff));
 		}
 
 	private:
 		std::array<uint32_t, YoungFolds> m_folds {};
-		uint64_t                         m_count     = 0;
-		int64_t                          m_epoch     = 0;
-		int64_t                          m_check     = INT64_MIN / 2;
-		uint64_t                         m_fresh     = 0;
-		bool                             m_pressured = false;
+		uint64_t                         m_count        = 0;
+		uint32_t                         m_frame_recent = 0;
+		uint32_t                         m_latest       = 0;
+		int64_t                          m_epoch        = 0;
+		int64_t                          m_check        = INT64_MIN / 2;
+		uint64_t                         m_fresh        = 0;
+		bool                             m_pressured    = false;
+		bool                             m_urgent       = false;
 	};
 };
 

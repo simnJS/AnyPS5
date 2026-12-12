@@ -125,8 +125,9 @@ void GraphicContext::LogMemoryMinute(const char* reason, uint64_t seconds, bool 
 	                    memory_budget_ext_enabled ? std::to_string(sample.usage) : "na",
 	                    memory_budget_ext_enabled ? std::to_string(sample.budget) : "na", local_blocks,
 	                    memory_budget_ext_enabled ? std::to_string(int64_t(sample.usage) - int64_t(local_blocks)) : "na");
-	line += fmt::format(" local_target={} board_usage={} board_total={}",
+	line += fmt::format(" local_target={} local_ceiling={} board_usage={} board_total={}",
 	                    memory_budget_ext_enabled ? std::to_string(sample.target) : "na",
+	                    memory_budget_ext_enabled ? std::to_string(sample.ceiling) : "na",
 	                    sample.board ? std::to_string(sample.board->used) : "na",
 	                    sample.board ? std::to_string(sample.board->total) : "na");
 	for (size_t i = 0; i < Names.size(); ++i) {

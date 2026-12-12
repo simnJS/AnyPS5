@@ -386,10 +386,12 @@ private:
 	void                   NoteBlockRegions(uint64_t begin, uint64_t end, bool insert);
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }
 	[[nodiscard]] uint64_t Frame() const noexcept;
-	void                   EvictOldBlocks();
+	void                   AgeMirrorByTime(int64_t now);
+	void                   DriveMirrorEviction(int64_t now, bool rate_limit_urgent);
+	uint64_t               EvictOldBlocks(bool force = false, uint64_t floor_over = 0);
 	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
 	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
-	void                   RelieveGuestMirror();
+	uint64_t               RelieveGuestMirror(bool* relief_checked = nullptr, bool* had_spoiled = nullptr);
 	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
 	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
 	void                   AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
@@ -694,7 +696,7 @@ private:
 	static constexpr uint64_t MirrorMaxRead       = 256;
 	static constexpr uint32_t MaxMirrorLines      = 8192;
 	void                      SubmitGuestMirror(SubmitInfo& submit);
-	void                      TickGuestMirror();
+	void                      TickGuestMirror(bool sample_host_access = true);
 	std::unique_ptr<GuestMirror> m_guest_mirror;
 	std::unique_ptr<GuestHostView> m_host_view;
 	std::unique_ptr<Buffer>      m_storage;
@@ -724,6 +726,10 @@ private:
 	uint64_t                     m_mirror_given_up        = 0;
 	uint64_t                     m_admit_fresh_bytes      = 0;
 	int64_t                      m_last_relief_ns         = 0;
+	int64_t                      m_last_fold_ns           = 0;
+	int64_t                      m_starved_evict_ns       = 0;
+	uint64_t                     m_starved_evict_seq      = 0;
+	uint64_t                     m_starved_relieved_seq   = 0;
 	static constexpr int64_t     ReliefPeriodNs           = 5'000'000;
 	void                      MarkMirrorLinesWritten(uint64_t vaddr, uint64_t size, uint64_t tick);
 	void                      AddMirrorLine(uint64_t line);

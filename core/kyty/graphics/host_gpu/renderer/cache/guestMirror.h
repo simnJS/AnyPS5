@@ -88,6 +88,7 @@ public:
 		uint64_t starved_ns         = 0;
 		uint64_t early_unbinds      = 0;
 		uint64_t spoiled_blocks     = 0;
+		uint64_t ceiling_refusals   = 0;
 	};
 
 	struct TeardownStats {
@@ -103,7 +104,7 @@ public:
 
 	static constexpr size_t   TeardownBindsPerCall = 256;
 	static constexpr uint64_t TeardownPauseNs      = 1'000'000;
-	static constexpr uint64_t StarveGraceNs        = 1'000'000'000;
+	static constexpr uint64_t StarveGraceNs        = 200'000'000;
 	static constexpr uint64_t StarveReportNs       = 2'000'000'000;
 	static constexpr uint64_t StarvePollNs         = 5'000'000;
 
@@ -205,6 +206,8 @@ public:
 	}
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
 	[[nodiscard]] uint64_t Starved() const noexcept { return m_starved.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t StarvationSequence() const noexcept { return m_starvation_seq.load(std::memory_order_acquire); }
+	void                   FailStarvation(uint64_t sequence) noexcept;
 	[[nodiscard]] bool     HasSpoiled() const noexcept { return m_spoiled_blocks_pending.load(std::memory_order_acquire) != 0; }
 	[[nodiscard]] Runs     TakeSpoiled();
 	[[nodiscard]] uint64_t UnrequestedBytes(uint64_t vaddr, uint64_t size) const noexcept;
@@ -245,6 +248,13 @@ private:
 	};
 	enum class Kind : uint8_t { Bind, Unbind };
 	enum class Stage : uint32_t { Idle, Allocating, Binding, Fence, AfterTick, Bookkeeping, Starved };
+	struct ScopedWaiter {
+		std::atomic<uint32_t>& count;
+		explicit ScopedWaiter(std::atomic<uint32_t>& waiters) noexcept : count(waiters) {
+			count.fetch_add(1, std::memory_order_acq_rel);
+		}
+		~ScopedWaiter() { count.fetch_sub(1, std::memory_order_acq_rel); }
+	};
 	struct Command {
 		Kind             kind = Kind::Bind;
 		std::vector<Run> runs;
@@ -283,8 +293,8 @@ private:
 	[[nodiscard]] static uint64_t ResidencyTraceId() noexcept;
 	[[nodiscard]] bool TakeResidencyBinderEvent() noexcept;
 	void               StopResidencyTrace(const char* reason) noexcept;
-	[[nodiscard]] Grant Allocate(uint64_t wanted);
-	[[nodiscard]] Grant Recover(uint64_t wanted, const Command& command);
+	[[nodiscard]] Grant Allocate(uint64_t wanted, bool allow_overshoot = false);
+	[[nodiscard]] Grant Recover(uint64_t wanted, const Command& command, bool& overshoot);
 	uint64_t           RunQueuedUnbinds();
 	void               Spoil(uint64_t first, uint64_t count);
 	void               Free(Slot slot);
@@ -359,6 +369,7 @@ private:
 	std::vector<uint32_t>              m_free_chunks;
 	uint64_t                           m_live_slots = 0;
 	VkResult                           m_last_failure = VK_SUCCESS;
+	bool                               m_last_failure_at_ceiling = false;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
 	MirrorEviction::Admission          m_admission;
 	MirrorEviction::Picker             m_picker;
@@ -371,10 +382,14 @@ private:
 	Runs                        m_spoiled KYTY_GUARDED_BY(m_mutex);
 	std::atomic<uint64_t>       m_spoiled_blocks_pending {0};
 	std::atomic<uint64_t>       m_starved {0};
+	std::atomic<uint64_t>       m_starvation_seq {0};
+	std::atomic<uint64_t>       m_relief_failed_seq {0};
+	std::atomic<uint32_t>       m_bind_waiters {0};
 	std::atomic<uint64_t>       m_starvations {0};
 	std::atomic<uint64_t>       m_starved_ns {0};
 	std::atomic<uint64_t>       m_early_unbinds {0};
 	std::atomic<uint64_t>       m_spoiled_blocks {0};
+	std::atomic<uint64_t>       m_ceiling_refusals {0};
 	inline static std::atomic<uint64_t> s_test_block_limit {0};
 
 	std::atomic<uint64_t> m_bound_blocks {0};

@@ -555,6 +555,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	const auto source = m_staging_buffer.Copy(metadata, sizeof(metadata), alignof(uint64_t));
 	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, sizeof(metadata));
 	m_residency_words.resize(RESIDENCY_SIZE / sizeof(uint32_t));
+	m_last_fold_ns = SteadyNs();
 	m_scheduler.SetSubmitHook(
 	    [](void* self, CommandBuffer& command, SubmitInfo& submit) {
 		    auto* cache = static_cast<BufferCache*>(self);
@@ -4964,7 +4965,7 @@ void BufferCache::SubmitGuestMirror(SubmitInfo& submit) {
 	if (wait.semaphore) submit.AddGatedWait(wait.semaphore, wait.value, wait.gate, wait.owner);
 }
 
-void BufferCache::TickGuestMirror() {
+void BufferCache::TickGuestMirror(bool sample_host_access) {
 	auto&      mirror = *m_guest_mirror;
 	const auto now    = static_cast<uint64_t>(SteadyNs());
 	if (m_guest_mirror_line == 0) {
@@ -4989,15 +4990,16 @@ void BufferCache::TickGuestMirror() {
 	    "{} blocks noted outside the mirror; "
 	    "{} reads of unbound blocks; "
 	    "{} binds waited for device memory ({:.1f} ms), {} blocks given back early for them, {} blocks left unbound; "
-	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
-	    "average (longest {:.2f} ms)\n",
+	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget, {} MiB ceiling, {} chunks refused at it{}); {} bind "
+	    "requests, {:.3f} ms from the request to the bound block on average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
 	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
 	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, stats.settles,
 	    mirror.OutsideBlocks(),
 	    stats.unbound_reads, stats.starvations, static_cast<double>(stats.starved_ns) / 1e6, stats.early_unbinds, stats.spoiled_blocks,
-	    local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
+	    local.usage / MiB, local.target / MiB, local.budget / MiB, local.ceiling / MiB, stats.ceiling_refusals,
+	    m_mirror_pacer.Urgent() ? ", evicting blocks unused since the frame before" : "", stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
@@ -5017,7 +5019,7 @@ void BufferCache::TickGuestMirror() {
 		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses),
 		    holes.checked, holes.kept, holes.kept_by_file, holes.quiet, holes.refreshes));
 		m_host_accesses = 0;
-		if (!m_host_access_read) {
+		if (sample_host_access && !m_host_access_read) {
 			if (!m_host_access_download) {
 				m_host_access_download = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
 				                                                  vk::BufferUsageFlagBits::eTransferDst, 16);
@@ -5036,28 +5038,71 @@ void BufferCache::TickGuestMirror() {
 	}
 }
 
+void BufferCache::AgeMirrorByTime(int64_t now) {
+	if (now - m_last_fold_ns < MirrorEviction::CheckNs) return;
+	const auto stamp = m_mirror_pacer.StampAt(now);
+	m_guest_mirror->Age(stamp);
+	m_mirror_pacer.FoldTime(stamp);
+	m_last_fold_ns = now;
+}
+
+void BufferCache::DriveMirrorEviction(int64_t now, bool rate_limit_urgent) {
+	const auto starved        = m_guest_mirror->Starved();
+	const auto starved_seq    = starved != 0 ? m_guest_mirror->StarvationSequence() : 0;
+	bool       relief_checked = false;
+	bool       had_spoiled    = false;
+	const auto relieved       = RelieveGuestMirror(&relief_checked, &had_spoiled);
+	const bool need_urgent    = (starved != 0 && relieved < starved) || had_spoiled;
+	const bool can_evict      = m_scheduler.Active() && m_scheduler.Recording();
+	const bool urgent_ready   = !rate_limit_urgent || starved == 0 || m_starved_evict_seq != starved_seq ||
+	                            now - m_starved_evict_ns >= MirrorEviction::RushNs;
+	uint64_t evicted       = 0;
+	bool     evict_checked = false;
+	if (can_evict && (need_urgent ? urgent_ready : m_mirror_pacer.Due(now))) {
+		evict_checked = true;
+		evicted       = EvictOldBlocks(need_urgent, relieved == 0 ? starved : 0);
+		if (starved_seq != 0) {
+			m_starved_evict_seq = starved_seq;
+			m_starved_evict_ns  = now;
+		}
+		if (rate_limit_urgent && m_mirror_pacer.Urgent()) AgeMirrorByTime(SteadyNs());
+	}
+	if (starved_seq != 0) {
+		if (relieved != 0 || evicted != 0) {
+			m_starved_relieved_seq = starved_seq;
+		} else if (relief_checked && evict_checked && m_starved_relieved_seq != starved_seq) {
+			m_guest_mirror->FailStarvation(starved_seq);
+		}
+	}
+}
+
 void BufferCache::RunGarbageCollector() {
 	m_gc_tick++;
 	m_host_view->Reap();
-	const auto stamp = m_mirror_pacer.StampAt(SteadyNs());
+	const auto now   = SteadyNs();
+	const auto stamp = m_mirror_pacer.StampAt(now);
 	m_guest_mirror->Age(stamp);
 	m_mirror_pacer.Fold(stamp);
+	m_last_fold_ns = now;
 	TickGuestMirror();
-	RelieveGuestMirror();
-	if (m_guest_mirror->Starved() == 0) EvictOldBlocks();
+	DriveMirrorEviction(now, false);
 }
 
 void BufferCache::PaceGuestMirror() {
-	RelieveGuestMirror();
-	if (m_guest_mirror->Starved() == 0 && m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
+	const auto now = SteadyNs();
+	AgeMirrorByTime(now);
+	TickGuestMirror(false);
+	DriveMirrorEviction(now, true);
 }
 
-void BufferCache::RelieveGuestMirror() {
+uint64_t BufferCache::RelieveGuestMirror(bool* relief_checked, bool* had_spoiled) {
+	uint64_t total = 0;
 	if (m_guest_mirror->HasSpoiled()) {
 		const auto spoiled = m_guest_mirror->TakeSpoiled();
 		uint64_t   bytes   = 0;
 		for (const auto& [begin, end]: spoiled) bytes += end - begin;
 		if (!spoiled.empty()) {
+			if (had_spoiled != nullptr) *had_spoiled = true;
 			ForgetBlocks(spoiled);
 			m_mirror_given_up += bytes;
 			::Log::WriteToConsoleAndLog(fmt::format(
@@ -5068,24 +5113,28 @@ void BufferCache::RelieveGuestMirror() {
 			    static_cast<double>(m_mirror_given_up) / static_cast<double>(MiB)));
 			const auto reclaim = std::max<uint64_t>(bytes, GuestMirror::ChunkBytes * 2);
 			const auto cold    = GiveBackColdBlocks(reclaim, "spoiled blocks after device-memory exhaustion");
+			total += cold;
 			if (cold < reclaim) {
-				(void)GiveBackBlocks(reclaim - cold, m_mirror_pacer.Recent(),
-				                     "clean blocks unused since the frame before",
-				                     "spoiled blocks after device-memory exhaustion");
+				total += GiveBackBlocks(reclaim - cold, m_mirror_pacer.Recent(),
+				                        "clean blocks unused since the frame before",
+				                        "spoiled blocks after device-memory exhaustion");
 			}
 		}
 	}
 	const auto starved = m_guest_mirror->Starved();
-	if (starved == 0) return;
+	if (starved == 0) return total;
 	const auto now = SteadyNs();
-	if (now - m_last_relief_ns < ReliefPeriodNs) return;
+	if (now - m_last_relief_ns < ReliefPeriodNs) return total;
+	if (relief_checked != nullptr) *relief_checked = true;
 	m_last_relief_ns = now;
 	const auto cold  = GiveBackColdBlocks(starved, "a bind waiting for device memory");
+	total += cold;
 	if (cold < starved) {
-		(void)GiveBackBlocks(starved - cold, m_mirror_pacer.Recent(),
-		                     "clean blocks unused since the frame before",
-		                     "a bind waiting for device memory");
+		total += GiveBackBlocks(starved - cold, m_mirror_pacer.Recent(),
+		                        "clean blocks unused since the frame before",
+		                        "a bind waiting for device memory");
 	}
+	return total;
 }
 
 uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
@@ -5144,7 +5193,7 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	if (growth < GuestMirror::AdmitBytes && !cumulative) return;
 	m_admit_fresh_bytes = 0;
 	const auto local    = m_graphics.GetLocalMemoryUsage();
-	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
+	const auto ceiling  = local.ceiling != 0 ? local.ceiling : (local.target != 0 ? std::min(local.target, local.budget) : local.budget);
 	if (ceiling == 0) return;
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
 	if (wanted <= ceiling) return;
@@ -5164,18 +5213,18 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
 }
 
-void BufferCache::EvictOldBlocks() {
+uint64_t BufferCache::EvictOldBlocks(bool force, uint64_t floor_over) {
 	KYTY_FRAME_STAGE(Evict);
-	if (!m_graphics.CanReportMemoryUsage()) {
-		return;
+	if (!m_graphics.CanReportMemoryUsage() || !m_scheduler.Active() || !m_scheduler.Recording()) {
+		return 0;
 	}
 	GuestMirror::EvictionContext context {};
-	(void)m_mirror_pacer.Run(
+	return m_mirror_pacer.Run(
 	    SteadyNs(),
 	    [this, &context] {
 		    const auto local = m_graphics.GetLocalMemoryUsage();
 		    context = {Frame(), local.usage, local.target};
-		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
+		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks(), local.ceiling};
 	    },
 	    [this, &context](uint64_t over, uint32_t older_than) -> GuestMirror::Runs& {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);
@@ -5194,7 +5243,8 @@ void BufferCache::EvictOldBlocks() {
 		    EvictBlocks(victims, true);
 		    m_guest_mirror_evictions++;
 		    return victims.size();
-	    });
+	    },
+	    force, floor_over);
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
@@ -5212,14 +5262,22 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 	if (runs.empty()) {
 		return;
 	}
+	const bool starved          = m_guest_mirror && m_guest_mirror->Starved() != 0;
+	bool       downloaded_async = false;
 	for (const auto& [begin, end]: runs) {
 		if (m_memory_tracker.IsRegionGpuModified(begin, end - begin)) {
-			(void)DownloadMemory<true>(begin, end - begin);
+			if (starved) {
+				(void)DownloadMemory<false>(begin, end - begin);
+			} else {
+				downloaded_async |= DownloadMemory<true>(begin, end - begin);
+			}
 		}
 	}
-	const auto tick = m_scheduler.CurrentTick();
-	m_scheduler.Wait(tick);
-	m_scheduler.WaitPriorityOperations(tick);
+	if (downloaded_async) {
+		const auto tick = m_scheduler.CurrentTick();
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
 	WaitReadbackQueueCopies();
 	ForgetBlocks(runs, age_eviction);
 }

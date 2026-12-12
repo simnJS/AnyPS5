@@ -275,6 +275,7 @@ struct VulkanImage {
 
 	vk::Format                    format      = vk::Format::eUndefined;
 	vk::ImageType                 image_type  = vk::ImageType::e2D;
+	vk::ImageTiling               tiling      = vk::ImageTiling::eOptimal;
 	vk::Extent3D                  extent      = {1, 1, 1};
 	uint32_t                      layers      = 1;
 	uint32_t                      mip_levels  = 1;
@@ -295,7 +296,7 @@ inline bool GraphicContext::ImageCountsAgainstLocalBudget(const VulkanImage& ima
 		return true;
 	}
 #if defined(_WIN32)
-	if (image.spilled && physical_device_properties.vendorID == 0x10de &&
+	if (image.spilled && image.tiling == vk::ImageTiling::eOptimal && physical_device_properties.vendorID == 0x10de &&
 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
 		return true;
 	}

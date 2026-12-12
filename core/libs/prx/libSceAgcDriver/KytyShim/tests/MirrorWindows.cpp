@@ -68,6 +68,9 @@ struct MirrorWindowsTestAccess {
 		graphics.m_memory_usage_override   = usage;
 	}
 	static void ForgetMemory(GraphicContext& graphics) { graphics.m_memory_override_enabled = false; }
+	static void CapLocalMemory(GraphicContext& graphics, uint64_t cap) {
+		graphics.m_local_memory_budget.Initialize(graphics.physical_device, graphics.physical_device_properties, cap);
+	}
 	static GuestHostView::HoleChecks TakeHoleChecks(BufferCache& cache) { return cache.m_host_view->TakeHoleChecks(); }
 };
 
@@ -2961,6 +2964,346 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	return failure;
 }
 
+uint64_t DeviceLocalBudget(const GraphicContext& graphics) {
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+	vk::PhysicalDeviceMemoryProperties2         properties {.pNext = &budget};
+	graphics.physical_device.getMemoryProperties2(&properties);
+	uint64_t limit = 0;
+	for (uint32_t heap = 0; heap < properties.memoryProperties.memoryHeapCount; heap++) {
+		if (properties.memoryProperties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) limit += budget.heapBudget[heap];
+	}
+	return limit;
+}
+
+uint64_t DeviceLocalUsage(const GraphicContext& graphics) {
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+	vk::PhysicalDeviceMemoryProperties2         properties {.pNext = &budget};
+	graphics.physical_device.getMemoryProperties2(&properties);
+	uint64_t usage = 0;
+	for (uint32_t heap = 0; heap < properties.memoryProperties.memoryHeapCount; heap++) {
+		if (properties.memoryProperties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) usage += budget.heapUsage[heap];
+	}
+	return usage;
+}
+
+const char* CheckVramCeiling(GraphicContext& graphics) {
+	constexpr uint64_t MiB       = uint64_t {1} << 20u;
+	constexpr uint64_t Step      = 16 * MiB;
+	constexpr uint64_t Frames    = 24;
+	constexpr uint64_t Headroom  = 8 * Step;
+	constexpr uint64_t Bytes     = Frames * Step;
+	constexpr uint64_t Fixture   = 962 * GuestMirror::GiB;
+	constexpr uint64_t Marked    = 4;
+	constexpr auto     FrameTime = std::chrono::milliseconds(MirrorEviction::RushNs / 1'000'000 + 10);
+	struct Uncap {
+		GraphicContext& graphics;
+		~Uncap() { MirrorWindowsTestAccess::CapLocalMemory(graphics, UINT64_MAX); }
+	} uncap {graphics};
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	void* guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, Bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the ceiling check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, Bytes};
+	struct Release {
+		RenderContext&    renderer;
+		BufferCache&      buffers;
+		CommandScheduler& scheduler;
+		bool              mapped = false;
+		~Release() {
+			if (!mapped) return;
+			MirrorWindowsTestAccess::DiscardGpuWrites(buffers, Fixture, Bytes);
+			renderer.UnmapMemory(Fixture, Bytes);
+			Finish(scheduler);
+		}
+	} release {renderer, buffers, scheduler};
+	if (!renderer.MapMemory(Fixture, Bytes)) return "could not register the windows of the ceiling check";
+	release.mapped = true;
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < Bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto mark = [](uint64_t frame, uint64_t index) { return 0xc0de0000u | static_cast<uint32_t>(frame * Marked + index); };
+	const auto request = [&](uint64_t at, uint64_t size, bool written) {
+		return buffers.ObtainRange(at, size, written, false, ObtainFrom::Mirror).first->Handle() == mirror->Handle();
+	};
+	const auto frame_end = [&] {
+		std::this_thread::sleep_for(FrameTime);
+		buffers.RunGarbageCollector();
+	};
+	AddressReader gpu(graphics, scheduler, 64);
+
+	if (!request(Fixture, mirror->BlockSize(), false)) return "the first block of the ceiling check did not use the mirror";
+	Finish(scheduler);
+	frame_end();
+	mirror->WaitIdle();
+	const auto base = DeviceLocalUsage(graphics);
+	const auto cap  = base + Headroom;
+	MirrorWindowsTestAccess::CapLocalMemory(graphics, cap);
+	const auto before = mirror->Totals();
+	uint64_t   peak   = base;
+	uint64_t   over   = 0;
+	for (uint64_t frame = 0; frame < Frames; frame++) {
+		const auto at = Fixture + frame * Step;
+		if (!request(at, Step, true)) return "a written range of the ceiling check did not use the mirror";
+		std::array<uint32_t, Marked> marks {};
+		for (uint64_t index = 0; index < Marked; index++) marks[index] = mark(frame, index);
+		gpu.Store(scheduler, mirror->DeviceAddress() + mirror->Offset(at), marks.data(), sizeof(marks));
+		Finish(scheduler);
+		mirror->WaitIdle();
+		const auto usage = DeviceLocalUsage(graphics);
+		peak = std::max(peak, usage);
+		if (usage > cap) over++;
+		std::printf("%s: frame %llu: device-local usage %llu MiB over the base, cap %llu MiB over it, %llu MiB bound in the mirror\n",
+		            Name, static_cast<unsigned long long>(frame), static_cast<unsigned long long>((usage - std::min(usage, base)) / MiB),
+		            static_cast<unsigned long long>(Headroom / MiB), static_cast<unsigned long long>(mirror->BoundBytes() / MiB));
+		frame_end();
+	}
+	mirror->WaitIdle();
+	const auto after = mirror->Totals();
+	std::printf("%s: base %llu MiB, cap %llu MiB, peak %llu MiB, %llu frames over the cap; %llu starvations, %llu blocks left "
+	            "unbound, %llu blocks unbound\n",
+	            Name, static_cast<unsigned long long>(base / MiB), static_cast<unsigned long long>(cap / MiB),
+	            static_cast<unsigned long long>(peak / MiB), static_cast<unsigned long long>(over),
+	            static_cast<unsigned long long>(after.starvations - before.starvations),
+	            static_cast<unsigned long long>(after.spoiled_blocks - before.spoiled_blocks),
+	            static_cast<unsigned long long>(after.unbound_blocks - before.unbound_blocks));
+	if (over != 0) return "device-local usage passed the lowered budget while the mirror grew";
+	if (after.spoiled_blocks != before.spoiled_blocks) return "the mirror left requested blocks unbound to stay under the lowered budget";
+	if (mirror->IsBound(Fixture)) return "the mirror kept the oldest written range under the lowered budget";
+	std::vector<uint32_t> backing(Step / sizeof(uint32_t));
+	if (!Libs::LibKernel::Memory::TryReadBacking(Fixture, backing.data(), Step)) return "could not read the guest backing of the ceiling check";
+	for (uint64_t index = 0; index < Marked; index++) {
+		if (backing[index] != mark(0, index)) return "an evicted range lost the GPU writes made in the mirror";
+	}
+	for (uint64_t index = Marked; index < backing.size(); index++) {
+		if (backing[index] != Pattern(index)) return "an evicted range changed guest bytes the GPU did not write";
+	}
+	if (!request(Fixture, Step, false)) return "an evicted range did not use the mirror again";
+	gpu.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(Fixture), 64);
+	Finish(scheduler);
+	const auto again = gpu.Words(64);
+	for (uint64_t index = 0; index < again.size(); index++) {
+		if (again[index] != backing[index]) return "an evicted range does not read its guest bytes when requested again";
+	}
+	return nullptr;
+}
+
+const char* CheckVramCeilingStarved(GraphicContext& graphics) {
+	constexpr uint64_t MiB       = uint64_t {1} << 20u;
+	constexpr uint64_t Step      = 16 * MiB;
+	constexpr uint64_t Frames    = 24;
+	constexpr uint64_t Headroom  = 8 * Step;
+	constexpr uint64_t Bytes     = Frames * Step;
+	constexpr uint64_t Fixture     = 962 * GuestMirror::GiB;
+	constexpr uint64_t Marked      = 4;
+	constexpr auto     CheckWait   = std::chrono::milliseconds(MirrorEviction::CheckNs / 1'000'000 + 50);
+	struct Uncap {
+		GraphicContext& graphics;
+		~Uncap() { MirrorWindowsTestAccess::CapLocalMemory(graphics, UINT64_MAX); }
+	} uncap {graphics};
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	void* guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, Bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the starved ceiling check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, Bytes};
+	struct Release {
+		RenderContext&    renderer;
+		BufferCache&      buffers;
+		CommandScheduler& scheduler;
+		bool              mapped = false;
+		~Release() {
+			if (!mapped) return;
+			MirrorWindowsTestAccess::DiscardGpuWrites(buffers, Fixture, Bytes);
+			renderer.UnmapMemory(Fixture, Bytes);
+			Finish(scheduler);
+		}
+	} release {renderer, buffers, scheduler};
+	if (!renderer.MapMemory(Fixture, Bytes)) return "could not register the windows of the starved ceiling check";
+	release.mapped = true;
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < Bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto mark = [](uint64_t step, uint64_t index) { return 0xd00d0000u | static_cast<uint32_t>(step * Marked + index); };
+	const auto request = [&](uint64_t at, uint64_t size, bool written) {
+		return buffers.ObtainRange(at, size, written, false, ObtainFrom::Mirror).first->Handle() == mirror->Handle();
+	};
+	AddressReader gpu(graphics, scheduler, 64);
+	const auto write_marks = [&](uint64_t step, uint64_t at) {
+		std::array<uint32_t, Marked> marks {};
+		for (uint64_t index = 0; index < Marked; index++) marks[index] = mark(step, index);
+		gpu.Store(scheduler, mirror->DeviceAddress() + mirror->Offset(at), marks.data(), sizeof(marks));
+	};
+
+	if (!request(Fixture, mirror->BlockSize(), false)) return "the first block of the starved ceiling check did not use the mirror";
+	Finish(scheduler);
+	mirror->WaitIdle();
+	const auto base   = DeviceLocalUsage(graphics);
+	const auto budget = DeviceLocalBudget(graphics);
+	const auto cap    = base + Headroom;
+	if (cap >= budget) return "the starved ceiling fixture cap is not below the device budget";
+	const auto hardware = graphics.GetLocalMemoryUsage();
+	if (hardware.budget > LocalMemoryBudget::CeilingMargin &&
+	    hardware.limit != hardware.budget - LocalMemoryBudget::OvershootMargin) {
+		return "hardware overshoot limit is not 64 MiB below the device budget";
+	}
+	MirrorWindowsTestAccess::CapLocalMemory(graphics, cap);
+
+	const auto before = mirror->Totals();
+	uint64_t   peak   = base;
+	uint64_t   over   = 0;
+	const auto check_usage = [&](const char* phase, uint64_t step) {
+		const auto usage = DeviceLocalUsage(graphics);
+		peak = std::max(peak, usage);
+		if (usage > cap || usage > budget) over++;
+		std::printf("%s: starved %s step %llu: device-local usage %llu MiB over base (cap %llu MiB, budget %llu MiB), %llu MiB bound\n",
+		            Name, phase, static_cast<unsigned long long>(step),
+		            static_cast<unsigned long long>((usage - std::min(usage, base)) / MiB),
+		            static_cast<unsigned long long>(Headroom / MiB),
+		            static_cast<unsigned long long>((budget - std::min(budget, base)) / MiB),
+		            static_cast<unsigned long long>(mirror->BoundBytes() / MiB));
+	};
+
+	const auto age_past_young = [&] {
+		for (int fold = 0; fold < 4; fold++) {
+			std::this_thread::sleep_for(CheckWait);
+			buffers.PaceGuestMirror();
+		}
+	};
+	buffers.PaceGuestMirror();
+
+	for (uint64_t step = 0; step < 4; step++) {
+		const auto at = Fixture + step * Step;
+		if (!request(at, Step, true)) return "a warm-up written range of the starved ceiling check did not use the mirror";
+		write_marks(step, at);
+		buffers.CommitWriteTicks();
+		Finish(scheduler);
+		check_usage("fill-a", step);
+	}
+	for (int fold = 0; fold < 2; fold++) {
+		std::this_thread::sleep_for(CheckWait);
+		buffers.PaceGuestMirror();
+	}
+
+	for (uint64_t step = 4; step < 8; step++) {
+		const auto at = Fixture + step * Step;
+		if (!request(at, Step, true)) return "a second-half written range of the starved ceiling check did not use the mirror";
+		write_marks(step, at);
+		buffers.CommitWriteTicks();
+		Finish(scheduler);
+		check_usage("fill-b", step);
+	}
+	std::this_thread::sleep_for(CheckWait);
+	buffers.PaceGuestMirror();
+	std::this_thread::sleep_for(CheckWait);
+
+	const auto starved_at = Fixture + 8 * Step;
+	if (!request(starved_at, Step, true)) return "a range past the ceiling did not use the mirror";
+	mirror->Flush();
+	for (int poll = 0; poll < 500 && mirror->Starved() == 0; poll++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	if (mirror->Starved() == 0) return "growth past the ceiling with no frame advance did not enter starvation";
+	buffers.PaceGuestMirror();
+	write_marks(8, starved_at);
+	buffers.CommitWriteTicks();
+	Finish(scheduler);
+	mirror->WaitIdle();
+	check_usage("starved-evict", 8);
+
+	const auto after_starved = mirror->Totals();
+	if (after_starved.starvations <= before.starvations) return "the starved ceiling check did not record a starvation";
+	if (after_starved.spoiled_blocks != before.spoiled_blocks) {
+		return "starved eviction of old GPU-written blocks left requested blocks unbound";
+	}
+	if (mirror->IsBound(Fixture)) return "starved urgent eviction did not evict the oldest GPU-written range";
+	std::vector<uint32_t> backing(Step / sizeof(uint32_t));
+	if (!Libs::LibKernel::Memory::TryReadBacking(Fixture, backing.data(), Step)) {
+		return "could not read the guest backing after starved eviction";
+	}
+	for (uint64_t index = 0; index < Marked; index++) {
+		if (backing[index] != mark(0, index)) return "starved eviction lost GPU writes made in the mirror";
+	}
+	for (uint64_t index = Marked; index < backing.size(); index++) {
+		if (backing[index] != Pattern(index)) return "starved eviction changed guest bytes the GPU did not write";
+	}
+
+	const auto burst_begin = std::chrono::steady_clock::now();
+	for (uint64_t step = 9; step < 17; step++) {
+		const auto at = Fixture + step * Step;
+		buffers.PaceGuestMirror();
+		if (!request(at, Step, true)) return "a burst range past the ceiling did not use the mirror";
+		write_marks(step, at);
+		buffers.CommitWriteTicks();
+		Finish(scheduler);
+		mirror->WaitIdle();
+		check_usage("burst", step);
+	}
+	const auto burst_ms       = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - burst_begin).count();
+	const auto after_burst    = mirror->Totals();
+	const auto burst_starved_ms = static_cast<double>(after_burst.starved_ns - after_starved.starved_ns) / 1e6;
+
+	age_past_young();
+	const auto before_recovery = mirror->Totals();
+	for (uint64_t step = 17; step < 21; step++) {
+		std::this_thread::sleep_for(CheckWait);
+		buffers.PaceGuestMirror();
+		const auto at = Fixture + step * Step;
+		if (!request(at, Step, true)) return "a post-burst range did not use the mirror";
+		write_marks(step, at);
+		buffers.CommitWriteTicks();
+		Finish(scheduler);
+		mirror->WaitIdle();
+		check_usage("recovery", step);
+	}
+	const auto after      = mirror->Totals();
+	const auto starved_ms = static_cast<double>(after.starved_ns - before.starved_ns) / 1e6;
+	std::printf("%s: starved ceiling: base %llu MiB, cap %llu MiB, budget %llu MiB, peak %llu MiB, over %llu, starvations %llu "
+	            "(%.2f ms total), burst %.2f ms, spoiled %llu, unbound %llu, frames %llu\n",
+	            Name, static_cast<unsigned long long>(base / MiB), static_cast<unsigned long long>(cap / MiB),
+	            static_cast<unsigned long long>(budget / MiB), static_cast<unsigned long long>(peak / MiB),
+	            static_cast<unsigned long long>(over),
+	            static_cast<unsigned long long>(after.starvations - before.starvations), starved_ms, burst_ms,
+	            static_cast<unsigned long long>(after.spoiled_blocks - before.spoiled_blocks),
+	            static_cast<unsigned long long>(after.unbound_blocks - before.unbound_blocks),
+	            static_cast<unsigned long long>(renderer.FrameNumber()));
+	if (renderer.FrameNumber() != 0) return "the starved ceiling check unexpectedly advanced frames";
+	if (over != 0) return "device-local usage passed the lowered cap or budget in the starved ceiling check";
+	if (burst_starved_ms > 100.0) return "growth past the ceiling during the burst blocked for more than 100 ms in total";
+	if (starved_ms > 150.0) return "starved recovery blocked close to the starvation grace limit";
+	if (burst_ms > 500.0) return "the burst past the ceiling stalled longer than allowed for its transfers";
+	if (after.starvations != before_recovery.starvations || after.spoiled_blocks != before_recovery.spoiled_blocks) {
+		return "time-based aging with no frame advance did not keep post-burst ranges under the ceiling";
+	}
+	age_past_young();
+	if (!request(Fixture, Step, false)) return "an evicted range of the starved ceiling check did not use the mirror again";
+	gpu.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(Fixture), 64);
+	Finish(scheduler);
+	const auto again = gpu.Words(64);
+	for (uint64_t index = 0; index < again.size(); index++) {
+		if (again[index] != backing[index]) return "an evicted range of the starved ceiling check lost its guest bytes";
+	}
+	return nullptr;
+}
+
 uint64_t MapGuestFixture() {
 	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
 	void*              guest   = reinterpret_cast<void*>(Fixture);
@@ -3009,6 +3352,36 @@ extern "C" int RunKytyHeapBudgetTest() {
 	return 0;
 }
 
+extern "C" int RunKytyMirrorVramCeilingTest() {
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	auto&                           graphics = gpu.graphics;
+	if (const auto* unavailable = gpu.Initialize(false, true, true)) {
+		std::printf("%s: skipped, %s\n", Name, unavailable);
+		return 77;
+	}
+	if (!graphics.memory_budget_ext_enabled) {
+		std::printf("%s: skipped, the device reports no memory budget\n", Name);
+		return 77;
+	}
+	if (!graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
+		return 1;
+	}
+	std::printf("%s: vram ceiling on %s\n", Name, graphics.physical_device_properties.deviceName.data());
+	if (const auto* failure = CheckVramCeiling(graphics)) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+		return 1;
+	}
+	if (const auto* failure = CheckVramCeilingStarved(graphics)) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+		return 1;
+	}
+	std::printf("%s: vram ceiling ok\n", Name);
+	return 0;
+}
 extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	const bool sparse_import_only     = mode == 1;
 	const bool refreshable_holes_only = mode == 2;

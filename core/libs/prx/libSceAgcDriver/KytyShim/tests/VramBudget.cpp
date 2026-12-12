@@ -520,6 +520,59 @@ bool CanSpill(const GraphicContext& graphics, const VulkanImage& backing) {
 	return false;
 }
 
+const char* CheckLinearTextureSpill(GraphicContext& graphics) {
+#if defined(_WIN32)
+	if (graphics.physical_device_properties.vendorID != 0x10de ||
+	    graphics.physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) return nullptr;
+	vk::ImageCreateInfo create {
+	    .imageType = vk::ImageType::e2D, .format = vk::Format::eR8G8B8A8Unorm,
+	    .extent = {4096, 4096, 1}, .mipLevels = 1, .arrayLayers = 1,
+	    .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+	    .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+	    .sharingMode = vk::SharingMode::eExclusive, .initialLayout = vk::ImageLayout::eUndefined};
+	vk::ImageFormatProperties supported {};
+	if (graphics.GetImageFormatProperties(create.format, create.imageType, vk::ImageTiling::eLinear,
+	    create.usage, create.flags, &supported) != vk::Result::eSuccess || supported.maxExtent.width < 4096 ||
+	    supported.maxExtent.height < 4096) return nullptr;
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT before {}, after {};
+	vk::PhysicalDeviceMemoryProperties2 memory {.pNext = &before};
+	graphics.physical_device.getMemoryProperties2(&memory);
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
+	VulkanImage image {};
+	if (!graphics.CreateImage(create, image, ImageAllocation::HeapTexture)) return "linear spill allocation failed";
+	memory.pNext = &after;
+	graphics.physical_device.getMemoryProperties2(&memory);
+	VkMemoryPropertyFlags flags = 0;
+	vmaGetAllocationMemoryProperties(graphics.spill_allocator, image.allocation, &flags);
+	bool footprint_ok = image.spilled && !image.charge.local && image.tiling == vk::ImageTiling::eLinear &&
+	    (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !graphics.ImageCountsAgainstLocalBudget(image);
+	int64_t host_growth = 0;
+	for (uint32_t heap = 0; heap < memory.memoryProperties.memoryHeapCount; ++heap) {
+		const auto delta = static_cast<int64_t>(after.heapUsage[heap]) - static_cast<int64_t>(before.heapUsage[heap]);
+		std::printf("linear spill heap %u: delta=%lld bytes\n", heap, static_cast<long long>(delta));
+		if (memory.memoryProperties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			footprint_ok &= delta <= 8 * static_cast<int64_t>(MiB);
+		} else {
+			host_growth += delta;
+		}
+	}
+	graphics.DeleteImage(image);
+	if (!footprint_ok || host_growth < 60 * static_cast<int64_t>(MiB)) return "linear spill did not move its charge to host memory";
+	create.extent = vk::Extent3D {64, 64, 1};
+	for (uint32_t variant = 0; variant < 2; ++variant) {
+		create.mipLevels = variant == 0 ? supported.maxMipLevels + 1 : 1;
+		create.arrayLayers = variant == 1 ? supported.maxArrayLayers + 1 : 1;
+		if (create.mipLevels > 7 || create.arrayLayers > 2) continue;
+		if (!graphics.CreateImage(create, image, ImageAllocation::HeapTexture)) return "optimal spill fallback failed";
+		const bool optimal = image.tiling == vk::ImageTiling::eOptimal && image.spilled &&
+		    graphics.ImageCountsAgainstLocalBudget(image);
+		graphics.DeleteImage(image);
+		if (!optimal) return "unsupported linear shape did not use charged optimal fallback";
+	}
+#endif
+	return nullptr;
+}
+
 const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& scheduler, TextureCache& textures,
                              uint64_t address, uint32_t width, uint32_t levels) {
 	TextureCache::ImageDesc desc {};
@@ -539,12 +592,15 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	Libs::LibKernel::Memory::WriteBacking(address, expected.data(), expected.size());
 	for (size_t i = 0; i < bytes; ++i) expected[i] = static_cast<uint8_t>((i * 37) ^ (i >> 7));
 
-	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
+	const bool start_spilled = levels == 1;
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, start_spilled ? 5 * GiB : 0);
 	const auto source = textures.FindImage(desc);
 	if (!textures.FindTexture(source, desc)) return "could not bind storage before the spill";
 	auto& image = textures.GetImage(source);
 	const bool source_local = image.backing.charge.local;
-	if (image.backing.spilled) return "source image unexpectedly spilled below threshold";
+	if (!start_spilled && image.backing.spilled) return "source image unexpectedly spilled below threshold";
+	std::printf("spill content source: levels=%u tiling=%d spilled=%d\n", levels,
+	            static_cast<int>(image.backing.tiling), image.backing.spilled);
 	Buffer upload(graphics, scheduler, MemoryUsage::Upload, 0, vk::BufferUsageFlagBits::eTransferSrc, bytes);
 	std::memcpy(upload.Mapped().data(), expected.data(), bytes);
 	upload.Flush(0, bytes);
@@ -1035,6 +1091,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		if (acceleration_storage && !VramBudgetTestAccess::MeasureArena(renderer)) return "acceleration storage retention";
 	}
 	if (spill_content) {
+		if (const auto* failure = CheckLinearTextureSpill(graphics)) return failure;
 		if (const auto* failure = CheckSpillContent(graphics, scheduler, textures, address, 128, 2)) return failure;
 		return CheckSpillContent(graphics, scheduler, textures, address + LazyCaseOffset, 256, 1);
 	}

@@ -114,6 +114,8 @@ LocalMemorySample LocalMemoryBudget::Read(vk::PhysicalDevice device, vk::Physica
 	}
 	if (m_read_board) sample.board = m_read_board();
 	sample.target = std::min(m_cap, m_discrete ? Target(sample.budget, sample.usage, size, sample.board) : sample.budget);
+	sample.ceiling = Ceiling(sample.budget, sample.target, m_cap);
+	sample.limit = Limit(sample.budget, sample.ceiling, m_cap);
 	sample.taken = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
 	m_sample = sample;
 	m_next_sample = now + std::chrono::milliseconds(100);
