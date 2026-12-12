@@ -357,7 +357,7 @@ uint64_t Buffer::GuestAddress(uint64_t offset) const noexcept {
 }
 
 bool Buffer::IsInBounds(uint64_t address, uint64_t size) const noexcept {
-	if (m_mirror != nullptr) return size != 0 && m_mirror->ContiguousSize(address, size) == size;
+	if (m_mirror != nullptr) return m_mirror->StorageForView(address, size).buffer == m_buffer;
 	return address >= m_cpu_address && size <= Size() && address - m_cpu_address <= Size() - size;
 }
 

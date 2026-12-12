@@ -139,6 +139,7 @@ public:
 	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false);
 	void FreeWindow(uint64_t address);
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
+	[[nodiscard]] StorageSpan StorageForView(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
 	[[nodiscard]] StorageSpan        Storage(uint64_t logical_offset) const noexcept;
@@ -273,6 +274,7 @@ private:
 	};
 
 	[[nodiscard]] bool CreateBuffers();
+	[[nodiscard]] StorageSpan ContiguousStorage(uint64_t address, uint64_t bytes) const noexcept;
 	void               DestroyBuffers();
 	void               BinderThread(std::stop_token stop);
 	void               Bind(const Command& command);

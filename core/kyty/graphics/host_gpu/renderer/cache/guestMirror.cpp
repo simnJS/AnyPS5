@@ -590,14 +590,26 @@ uint64_t GuestMirror::Address(uint64_t offset) const noexcept {
 }
 
 uint64_t GuestMirror::ContiguousSize(uint64_t address, uint64_t bytes) const noexcept {
+	return ContiguousStorage(address, bytes).bytes;
+}
+
+GuestMirror::StorageSpan GuestMirror::StorageForView(uint64_t address, uint64_t bytes) const noexcept {
+	if (bytes == 0) return {};
+	const auto storage = ContiguousStorage(address, bytes);
+	return storage.bytes == bytes ? storage : StorageSpan {};
+}
+
+GuestMirror::StorageSpan GuestMirror::ContiguousStorage(uint64_t address, uint64_t bytes) const noexcept {
 	const auto first = Offset(address);
-	if (first >= m_size) return 0;
-	bytes = std::min({bytes, Storage(first).bytes, m_guest_span - (address - m_base)});
+	auto storage = Storage(first);
+	if (storage.buffer == nullptr) return {};
+	bytes = std::min({bytes, storage.bytes, m_guest_span - (address - m_base)});
 	auto contiguous = std::min(bytes, WindowRemaining(address));
 	while (contiguous < bytes && Offset(address + contiguous) == first + contiguous) {
 		contiguous += std::min(bytes - contiguous, WindowSize);
 	}
-	return contiguous;
+	storage.bytes = contiguous;
+	return storage;
 }
 
 void GuestMirror::FreeWindow(uint64_t address) {
