@@ -46,7 +46,8 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
                                        const GraphicsPipelineKey&                 key,
                                        const std::array<const ShaderModule*, 4>& stages,
                                        vk::PipelineCache cache, vk::PipelineCreateFlags flags,
-                                       vk::Pipeline& out, bool* restored = nullptr);
+                                       vk::Pipeline& out, bool* restored = nullptr,
+                                       bool* stale_dictionary = nullptr);
 struct BuiltGraphicsPipelineLibrary {
 	vk::Pipeline                    pipeline = nullptr;
 	std::array<vk::ShaderModule, 3> owned_modules {};
@@ -155,7 +156,8 @@ public:
 	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
-	                    const Stages& stages);
+	                    const Stages& stages, bool replace_stale = false);
+	void QueueStaleWhole(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] uint64_t OptimizedReady() const {
 		return m_optimized_ready.load(std::memory_order_acquire);
 	}
@@ -172,8 +174,9 @@ private:
 	struct OptimizedJob {
 		GraphicsPipelineKey key {};
 		Stages              stages {};
-		bool                native = false;
-		vk::PipelineLayout  layout = nullptr;
+		bool                native        = false;
+		bool                replace_stale = false;
+		vk::PipelineLayout  layout        = nullptr;
 	};
 
 	enum class Origin : uint8_t { Link, Ahead, Recorded, CacheOnly };
@@ -226,6 +229,7 @@ private:
 	std::condition_variable   m_optimized_available;
 	std::condition_variable   m_optimized_done;
 	std::deque<OptimizedJob>  m_optimized_jobs;
+	std::unordered_set<GraphicsPipelineKey, PipelineCache::GraphicsPipelineKeyHash> m_stale_whole_queued;
 	std::vector<Optimized>    m_optimized;
 	bool                      m_optimized_stopping = false;
 	size_t                    m_optimized_active = 0;

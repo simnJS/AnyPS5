@@ -110,6 +110,18 @@ target_link_libraries(kyty_shim_cfg_dominance_tests PRIVATE Kyty::gpu libkernel 
 add_test(NAME kyty_shim_cfg_dominance COMMAND kyty_shim_cfg_dominance_tests)
 set_tests_properties(kyty_shim_cfg_dominance PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_cfg_dominance: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+
+add_test_executable(kyty_shim_stale_dictionary_binaries_tests ${CMAKE_CURRENT_SOURCE_DIR}/StaleDictionaryBinaries.cpp)
+target_include_directories(kyty_shim_stale_dictionary_binaries_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_stale_dictionary_binaries_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/xxHash)
+configure_host_test_executable(kyty_shim_stale_dictionary_binaries_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_stale_dictionary_binaries_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_stale_dictionary_binaries_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_stale_dictionary_binaries COMMAND kyty_shim_stale_dictionary_binaries_tests)
+set_tests_properties(kyty_shim_stale_dictionary_binaries PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_stale_dictionary_binaries: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 add_test_executable(kyty_shim_half_profile_tests ${CMAKE_CURRENT_SOURCE_DIR}/HalfProfile.cpp)

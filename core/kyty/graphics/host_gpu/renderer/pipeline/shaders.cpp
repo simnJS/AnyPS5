@@ -236,7 +236,7 @@ std::string DriverCreationName() {
 }
 
 std::string BinaryLookupText(const BinaryLookup& lookup) {
-	if (lookup.result == vk::Result::eSuccess) {
+	if (lookup.result == vk::Result::eSuccess || std::string_view(lookup.reason) == "stale-dictionary") {
 		return lookup.reason;
 	}
 	return fmt::format("{}:{}", lookup.reason, vk::to_string(lookup.result));
@@ -505,9 +505,11 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 		lookup.reason = "size";
 		return std::nullopt;
 	}
-	const auto is_dictionary = [](const ComputeBinaryRecord& record) { return IsDriverDictionary(record.key); };
-	const auto dictionaries  = omit_driver_dictionary ? std::ranges::count_if(records, is_dictionary) : 0;
-	const bool can_omit      = dictionaries != 0 && std::cmp_not_equal(dictionaries, header.count);
+	const auto is_dictionary     = [](const ComputeBinaryRecord& record) { return IsDriverDictionary(record.key); };
+	const bool has_dictionary    = std::ranges::any_of(records, is_dictionary);
+	const auto dictionaries      = omit_driver_dictionary ? std::ranges::count_if(records, is_dictionary) : 0;
+	const bool can_omit          = dictionaries != 0 && std::cmp_not_equal(dictionaries, header.count);
+	const bool dictionary_loaded = has_dictionary && DriverDictionariesLoaded(device, records);
 	std::vector<vk::PipelineBinaryKeyKHR>  all_keys(header.count);
 	std::vector<vk::PipelineBinaryDataKHR> all_data(header.count);
 	std::vector<std::vector<uint8_t>>      stored(shared ? header.count : 0);
@@ -576,14 +578,18 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 		info.pNext            = saved_next;
 		return out;
 	};
-	const bool omit_now = can_omit && DriverDictionariesLoaded(device, records);
+	const bool omit_now = can_omit && dictionary_loaded;
 	auto       restored = try_restore(omit_now);
 	if (!restored && omit_now && std::string_view(lookup.reason) == "driver-pipeline") {
 		ForgetDriverDictionaries(device, records);
 		restored = try_restore(false);
 	}
-	if (restored && *restored == vk::Result::eSuccess && dictionaries != 0) {
+	if (restored && *restored == vk::Result::eSuccess && has_dictionary) {
 		RememberDriverDictionaries(device, records);
+	} else if (!restored && has_dictionary && !dictionary_loaded &&
+	           std::string_view(lookup.reason) == "driver-pipeline" &&
+	           lookup.result == vk::Result::ePipelineCompileRequired) {
+		lookup = {.reason = "stale-dictionary", .result = vk::Result::ePipelineCompileRequired};
 	}
 	return restored;
 }
@@ -711,7 +717,11 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 			return false;
 		}
 	}
-	return WriteComputeBinaryIndex(path, header, records);
+	if (!WriteComputeBinaryIndex(path, header, records)) {
+		return false;
+	}
+	RememberDriverDictionaries(device, records);
+	return true;
 }
 
 bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinaryHeader& expected, bool allow_empty) {
@@ -750,7 +760,8 @@ template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
                                                   ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
                                                   const char*& mode, const char* kind, bool allow_empty = false,
-                                                  uint64_t shader_hash = 0) {
+                                                  uint64_t shader_hash = 0, bool* stale_dictionary = nullptr) {
+	if (stale_dictionary != nullptr) *stale_dictionary = false;
 	const auto device = graphics.device;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	vk::PipelineBinaryKeyKHR  exact {};
@@ -803,7 +814,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 			             BinaryLookupText(lookup).c_str(), result.c_str());
 		}
 		if (restored) {
-			last.pending_known_miss = false;
+			last = {};
 			mode = "binary";
 			return restored;
 		}
@@ -816,6 +827,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		lookup = last.lookup;
 		last.pending_known_miss = false;
 	}
+	if (stale_dictionary != nullptr) *stale_dictionary = std::string_view(lookup.reason) == "stale-dictionary";
 	if (cache_mode == ComputePipelineCacheMode::Lookup) {
 		return std::nullopt;
 	}
@@ -844,6 +856,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		return std::nullopt;
 	}
 	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
+	if (saved) last = {};
 	if (capture_lease) capture_lease->Finish(saved);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
@@ -920,6 +933,12 @@ std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::file
 		names.push_back(ComputeBinaryRecordName(header.device.Hash(), record.checksum));
 	}
 	return names;
+}
+
+void ClearLoadedDriverDictionaries(vk::Device device) {
+	auto&           registry = LoadedDriverDictionaries();
+	std::lock_guard lock(registry.mutex);
+	registry.loaded.erase(static_cast<VkDevice>(device));
 }
 
 #endif
@@ -1556,7 +1575,8 @@ public:
 	                  vk::Pipeline& out, bool probe = false) {
 		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 		if (!lookup && !probe) t_driver_cache_written = false;
-		m_restored = false;
+		m_restored         = false;
+		m_stale_dictionary = false;
 		if (m_missing) return vk::Result::eErrorInitializationFailed;
 		pipeline_info.layout = layout;
 		const ScopedDriverCreation creation(
@@ -1571,7 +1591,8 @@ public:
 			const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
 			                        : lookup ? ComputePipelineCacheMode::Lookup
 			                                 : ComputePipelineCacheMode::Full;
-			const auto binary = CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics");
+			const auto binary = CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics",
+			                                             false, 0, &m_stale_dictionary);
 			if (probe) return binary.value_or(vk::Result::ePipelineCompileRequired);
 			if (binary) {
 				m_restored = std::string_view(mode) == "binary";
@@ -1580,7 +1601,9 @@ public:
 			}
 		}
 		if (probe) return vk::Result::ePipelineCompileRequired;
-		if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
+		if (lookup && (m_stale_dictionary || !cache || !m_graphics.pipeline_cache_lookup_enabled)) {
+			return vk::Result::ePipelineCompileRequired;
+		}
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;
 			const auto result = CreateLoggedGraphicsPipeline(m_graphics.device, cache, pipeline_info, out);
@@ -1668,6 +1691,7 @@ public:
 				t_driver_cache_written = false;
 			}
 			std::optional<vk::Result> binary;
+			bool                      stale_dictionary = false;
 			m_restored = false;
 			if (PipelineBinariesUsable(m_graphics)) {
 				const char* mode = "none";
@@ -1676,7 +1700,7 @@ public:
 				                        : lookup ? ComputePipelineCacheMode::Lookup
 				                                 : ComputePipelineCacheMode::Full;
 				binary = CreatePipelineWithBinary(m_graphics, create, cache_mode, handle, mode, "graphics_library",
-				                                  create.stageCount == 0);
+				                                  create.stageCount == 0, 0, &stale_dictionary);
 				if (probe) {
 					m_on_disk = binary.has_value();
 					return {};
@@ -1692,7 +1716,7 @@ public:
 			bool cache_restored = false;
 			if (binary) {
 				result = *binary;
-			} else if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) {
+			} else if (lookup && (stale_dictionary || !cache || !m_graphics.pipeline_cache_lookup_enabled)) {
 				result = vk::Result::ePipelineCompileRequired;
 			} else {
 				const bool verify =
@@ -1718,15 +1742,17 @@ public:
 		return m_stages[stage] != nullptr ? stage_name : nullptr;
 	}
 	[[nodiscard]] bool Restored() const { return m_restored; }
+	[[nodiscard]] bool StaleDictionary() const { return m_stale_dictionary; }
 	[[nodiscard]] bool OnDisk() const { return m_on_disk; }
 
 	GraphicContext&                            m_graphics;
 	const GraphicsPipelineKey&                 m_key;
 	const std::array<const ShaderModule*, 4>& m_stages;
 	std::array<const ShaderModule*, 4>        m_acquired {};
-	bool                                       m_missing  = false;
-	bool                                       m_restored = false;
-	bool                                       m_on_disk  = false;
+	bool                                       m_missing          = false;
+	bool                                       m_restored         = false;
+	bool                                       m_stale_dictionary = false;
+	bool                                       m_on_disk          = false;
 	bool                                       mesh       = false;
 	bool                                       with_depth = false;
 	vk::ShaderModule                           tess_control_shader_module = nullptr;
@@ -1789,10 +1815,11 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
                                        const GraphicsPipelineKey&                 key,
                                        const std::array<const ShaderModule*, 4>& stages,
                                        vk::PipelineCache cache, vk::PipelineCreateFlags flags,
-                                       vk::Pipeline& out, bool* restored) {
+                                       vk::Pipeline& out, bool* restored, bool* stale_dictionary) {
 	GraphicsPipelineState state(graphics, key, stages, true);
 	const auto            result = state.Create(cache, layout.pipeline_layout, flags, out);
 	if (restored != nullptr) *restored = state.Restored();
+	if (stale_dictionary != nullptr) *stale_dictionary = state.StaleDictionary();
 	return result;
 }
 
@@ -2186,17 +2213,18 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 #if defined(ANYPS5_KYTY)
 		t_driver_creation.words = module.spirv_words;
 		t_driver_creation.module = module.id;
-		const bool driver_lookup = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
+		const bool                driver_lookup    = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
 		std::optional<vk::Result> binary;
+		bool                      stale_dictionary = false;
 		if (PipelineBinariesUsable(graphics)) {
 			binary = CreatePipelineWithBinary(graphics, info, cache_mode, pipeline.pipeline, mode, "compute", false,
-			                                  module.info.shader_hash);
+			                                  module.info.shader_hash, &stale_dictionary);
 		}
 		const bool probe = cache_mode == ComputePipelineCacheMode::Probe;
 		if (binary) {
 			if (!probe) AuditBinaryCreation("compute", module.id, lookup, mode, *binary);
 			result = *binary;
-		} else if (probe || (lookup && !driver_lookup)) {
+		} else if (probe || (lookup && (stale_dictionary || !driver_lookup))) {
 			result = vk::Result::ePipelineCompileRequired;
 		} else {
 			const auto create = [&](vk::PipelineCreateFlags flags) {

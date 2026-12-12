@@ -160,6 +160,7 @@ void PipelineLibraries::RequestStop() {
 		std::lock_guard lock(m_optimized_mutex);
 		m_optimized_stopping = true;
 		m_optimized_jobs.clear();
+		m_stale_whole_queued.clear();
 		for (auto& thread: m_optimized_workers) {
 			thread.request_stop();
 		}
@@ -282,6 +283,20 @@ std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
 				m_queue.push_front(slot);
 			}
 		}
+	} else if (queued && !slot->background && slot->state == Library::State::Queued && !m_stopping) {
+		if (ahead) {
+			slot->ahead = true;
+			m_ahead_requested.fetch_add(1, std::memory_order_relaxed);
+		}
+		slot->background = true;
+		if (urgent) {
+			m_queue.push_front(slot);
+		} else {
+			m_queue.push_back(slot);
+		}
+		lock.unlock();
+		m_available.notify_one();
+		lock.lock();
 	}
 	return slot;
 }
@@ -778,14 +793,34 @@ void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages&
 }
 
 void PipelineLibraries::QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
-                                       const Stages& stages) {
+                                       const Stages& stages, bool replace_stale) {
 	{
 		std::lock_guard lock(m_optimized_mutex);
 		if (m_optimized_stopping) {
 			return;
 		}
-		m_optimized_jobs.push_back(
-		    {.key = key, .stages = stages, .native = linked.native_bindings, .layout = linked.pipeline_layout});
+		if (replace_stale) {
+			if (!m_stale_whole_queued.insert(key).second) {
+				return;
+			}
+			m_optimized_jobs.push_front(
+			    {.key = key, .stages = stages, .native = linked.native_bindings, .replace_stale = true,
+			     .layout = linked.pipeline_layout});
+		} else {
+			m_optimized_jobs.push_back(
+			    {.key = key, .stages = stages, .native = linked.native_bindings, .layout = linked.pipeline_layout});
+		}
+	}
+	m_optimized_available.notify_one();
+}
+
+void PipelineLibraries::QueueStaleWhole(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
+	{
+		std::lock_guard lock(m_optimized_mutex);
+		if (m_optimized_stopping || !m_stale_whole_queued.insert(key).second) {
+			return;
+		}
+		m_optimized_jobs.push_front({.key = key, .stages = stages, .native = native, .replace_stale = true});
 	}
 	m_optimized_available.notify_one();
 }
@@ -815,12 +850,37 @@ void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
 			job = m_optimized_jobs.front();
 			m_optimized_jobs.pop_front();
 		}
+		struct StaleRelease {
+			PipelineLibraries& owner;
+			const OptimizedJob& job;
+			~StaleRelease() {
+				if (!job.replace_stale) return;
+				std::lock_guard lock(owner.m_optimized_mutex);
+				owner.m_stale_whole_queued.erase(job.key);
+			}
+		} const stale_release {*this, job};
 		size_t words = 0;
 		for (const auto* stage: job.stages) {
 			if (stage != nullptr) words += stage->spirv_words;
 		}
-		const auto ticket = m_cache.AdmitOptimization(stop, words);
+		const auto ticket = job.replace_stale ? m_cache.AdmitWorker(stop, words, true, false)
+		                                      : m_cache.AdmitOptimization(stop, words);
 		if (!ticket) return;
+		if (!job.layout) {
+			PipelineCache::Pipeline owned;
+			owned.native_bindings = job.native;
+			CreateGraphicsPipelineLayout(m_graphics, owned, job.key, job.stages);
+			const auto started = std::chrono::steady_clock::now();
+			const auto result  = CreateGraphicsPipelineWhole(m_graphics, owned, job.key, job.stages,
+			                                                 m_cache.m_driver_cache, {}, owned.pipeline);
+			if (result == vk::Result::eSuccess && owned.pipeline) {
+				m_optimized_ns.fetch_add(Elapsed(started), std::memory_order_relaxed);
+				m_optimized_built.fetch_add(1, std::memory_order_relaxed);
+				m_cache.NoteCreatedPipeline(started);
+			}
+			m_cache.DestroyPreparedPipeline(owned);
+			continue;
+		}
 		PipelineCache::Pipeline layout;
 		layout.native_bindings = job.native;
 		layout.pipeline_layout = job.layout;

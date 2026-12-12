@@ -6306,15 +6306,20 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 		return false;
 	}
 	CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
+	bool whole_stale = false;
 	if (cached && CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache,
 	                                          vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired,
-	                                          pipeline.pipeline) == vk::Result::eSuccess &&
+	                                          pipeline.pipeline, nullptr, &whole_stale) == vk::Result::eSuccess &&
 	    pipeline.pipeline) {
 		return true;
 	}
 	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
 	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
-		if (!link_cached) m_libraries->QueueOptimized(pipeline, key, stages);
+		if (!link_cached) {
+			m_libraries->QueueOptimized(pipeline, key, stages, whole_stale);
+		} else if (whole_stale) {
+			m_libraries->QueueStaleWhole(key, stages, pipeline.native_bindings);
+		}
 		return true;
 	}
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -6337,11 +6342,12 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		return false;
 	}
 	CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
+	bool whole_stale = false;
 	if (PipelineBinariesUsable(m_graphics) || (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr)) {
 		vk::Pipeline cached = nullptr;
 		if (CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache,
 		                                vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired,
-		                                cached) == vk::Result::eSuccess &&
+		                                cached, nullptr, &whole_stale) == vk::Result::eSuccess &&
 		    cached) {
 			pipeline.pipeline = cached;
 			route             = "driver-cache";
@@ -6349,7 +6355,7 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		}
 	}
 	if (m_libraries->Link(pipeline, key, stages)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
+		m_libraries->QueueOptimized(pipeline, key, stages, whole_stale);
 		return true;
 	}
 	route = "whole-failed-link";
