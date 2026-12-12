@@ -750,7 +750,8 @@ template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
                                                   ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
                                                   const char*& mode, const char* kind, bool allow_empty = false,
-                                                  uint64_t shader_hash = 0) {
+                                                  uint64_t shader_hash = 0, bool* saved_out = nullptr) {
+	if (saved_out != nullptr) *saved_out = false;
 	const auto device = graphics.device;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	vk::PipelineBinaryKeyKHR  exact {};
@@ -805,6 +806,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		if (restored) {
 			last.pending_known_miss = false;
 			mode = "binary";
+			if (saved_out != nullptr) *saved_out = *restored == vk::Result::eSuccess;
 			return restored;
 		}
 		if (std::string_view(lookup.reason) != "absent") {
@@ -845,6 +847,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
 	if (capture_lease) capture_lease->Finish(saved);
+	if (saved_out != nullptr) *saved_out = saved;
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
@@ -1556,7 +1559,8 @@ public:
 	                  vk::Pipeline& out, bool probe = false) {
 		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 		if (!lookup && !probe) t_driver_cache_written = false;
-		m_restored = false;
+		m_restored   = false;
+		m_restorable = false;
 		if (m_missing) return vk::Result::eErrorInitializationFailed;
 		pipeline_info.layout = layout;
 		const ScopedDriverCreation creation(
@@ -1566,15 +1570,18 @@ public:
 			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
 		if (PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
-			const char* mode = "none";
-			pipeline_info.flags = flags;
+			const char* mode      = "none";
+			bool        saved     = false;
+			pipeline_info.flags   = flags;
 			const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
 			                        : lookup ? ComputePipelineCacheMode::Lookup
 			                                 : ComputePipelineCacheMode::Full;
-			const auto binary = CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics");
+			const auto binary =
+			    CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics", false, 0, &saved);
 			if (probe) return binary.value_or(vk::Result::ePipelineCompileRequired);
 			if (binary) {
-				m_restored = std::string_view(mode) == "binary";
+				m_restored   = std::string_view(mode) == "binary";
+				m_restorable = *binary == vk::Result::eSuccess && (m_restored || saved);
 				AuditBinaryCreation("graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key), lookup, mode, *binary);
 				return *binary;
 			}
@@ -1595,7 +1602,8 @@ public:
 		const bool verify         = !lookup && cache && m_graphics.pipeline_cache_lookup_enabled && GraphicsDefects::Drawing();
 		const auto result         = CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
 		                                                  flags, out, create, verify, &cache_restored);
-		m_restored = cache_restored;
+		m_restored   = cache_restored;
+		m_restorable = result == vk::Result::eSuccess && cache != nullptr && m_graphics.pipeline_cache_lookup_enabled;
 		if (!lookup && !cache_restored && cache && result == vk::Result::eSuccess) {
 			t_driver_cache_written = true;
 		}
@@ -1668,7 +1676,9 @@ public:
 				t_driver_cache_written = false;
 			}
 			std::optional<vk::Result> binary;
-			m_restored = false;
+			bool                      saved = false;
+			m_restored                      = false;
+			m_restorable                    = false;
 			if (PipelineBinariesUsable(m_graphics)) {
 				const char* mode = "none";
 				create.flags = flags;
@@ -1676,13 +1686,14 @@ public:
 				                        : lookup ? ComputePipelineCacheMode::Lookup
 				                                 : ComputePipelineCacheMode::Full;
 				binary = CreatePipelineWithBinary(m_graphics, create, cache_mode, handle, mode, "graphics_library",
-				                                  create.stageCount == 0);
+				                                  create.stageCount == 0, 0, &saved);
 				if (probe) {
 					m_on_disk = binary.has_value();
 					return {};
 				}
 				if (binary) AuditBinaryCreation("graphics_library", key, lookup, mode, *binary);
-				m_restored = binary && std::string_view(mode) == "binary";
+				m_restored   = binary && std::string_view(mode) == "binary";
+				m_restorable = binary && *binary == vk::Result::eSuccess && (m_restored || saved);
 			}
 			if (probe) return {};
 			const auto build = [&](vk::PipelineCreateFlags flags) {
@@ -1699,6 +1710,7 @@ public:
 				    !lookup && cache && m_graphics.pipeline_cache_lookup_enabled && GraphicsDefects::Drawing();
 				result = CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build, verify, &cache_restored);
 				if (cache_restored) m_restored = true;
+				m_restorable = result == vk::Result::eSuccess && cache != nullptr && m_graphics.pipeline_cache_lookup_enabled;
 			}
 			if (!lookup && !binary && !m_restored && cache && result == vk::Result::eSuccess) {
 				t_driver_cache_written = true;
@@ -1718,15 +1730,17 @@ public:
 		return m_stages[stage] != nullptr ? stage_name : nullptr;
 	}
 	[[nodiscard]] bool Restored() const { return m_restored; }
+	[[nodiscard]] bool Restorable() const { return m_restorable; }
 	[[nodiscard]] bool OnDisk() const { return m_on_disk; }
 
 	GraphicContext&                            m_graphics;
 	const GraphicsPipelineKey&                 m_key;
 	const std::array<const ShaderModule*, 4>& m_stages;
 	std::array<const ShaderModule*, 4>        m_acquired {};
-	bool                                       m_missing  = false;
-	bool                                       m_restored = false;
-	bool                                       m_on_disk  = false;
+	bool                                       m_missing    = false;
+	bool                                       m_restored   = false;
+	bool                                       m_restorable = false;
+	bool                                       m_on_disk    = false;
 	bool                                       mesh       = false;
 	bool                                       with_depth = false;
 	vk::ShaderModule                           tess_control_shader_module = nullptr;
@@ -1761,11 +1775,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache,
-                            bool*                                      restored) {
+                            bool*                                      restored,
+                            bool*                                      restorable) {
 	GraphicsPipelineState state(graphics, key, stages, true);
 	state.ApplyLayout(pipeline);
 	const auto result = state.Create(driver_cache, pipeline.pipeline_layout, {}, pipeline.pipeline);
 	if (restored != nullptr) *restored = state.Restored();
+	if (restorable != nullptr) *restorable = state.Restorable();
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64
 		     ", ds 0x%016" PRIx64 ", ps 0x%016" PRIx64 "\n",
@@ -1816,7 +1832,10 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
 	if (!pipeline) {
 		return {};
 	}
-	return {.pipeline = pipeline, .owned_modules = state.ReleaseGeneratedModules(), .restored = state.Restored()};
+	return {.pipeline      = pipeline,
+	        .owned_modules = state.ReleaseGeneratedModules(),
+	        .restored      = state.Restored(),
+	        .restorable    = state.Restorable()};
 }
 
 bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout layout, const GraphicsPipelineKey& key,
@@ -1858,8 +1877,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache,
-                            bool*                                      restored) {
+                            bool*                                      restored,
+                            bool*                                      restorable) {
 	if (restored != nullptr) *restored = false;
+	if (restorable != nullptr) *restorable = false;
 	const auto& rendering     = key.rendering;
 	const auto& vertex_input  = key.vertex_input;
 	const auto& static_params = key.static_params;

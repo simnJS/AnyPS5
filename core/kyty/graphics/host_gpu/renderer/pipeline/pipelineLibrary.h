@@ -50,7 +50,8 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 struct BuiltGraphicsPipelineLibrary {
 	vk::Pipeline                    pipeline = nullptr;
 	std::array<vk::ShaderModule, 3> owned_modules {};
-	bool                            restored = false;
+	bool                            restored   = false;
+	bool                            restorable = false;
 };
 
 BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
@@ -259,6 +260,7 @@ private:
 	std::array<std::atomic<uint64_t>, 2> m_stage_requested {};
 	std::array<std::atomic<uint64_t>, 2> m_stage_on_disk {};
 	size_t                               m_recorded_kept = 0;
+	friend struct GraphicsPipelineReleaseTestAccess;
 };
 
 }

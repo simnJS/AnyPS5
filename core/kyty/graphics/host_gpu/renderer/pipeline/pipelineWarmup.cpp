@@ -182,6 +182,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	const bool lookup = driver_cache_restored && !shared && m_graphics.pipeline_cache_lookup_enabled;
 	const bool release = WarmUpRelease();
 	std::vector<const ShaderModule*> dropped;
+	std::vector<GraphicsPipelineKey> dropped_graphics;
 	std::mutex dropped_mutex;
 	const auto drop = [this, release, &dropped, &dropped_mutex](Pipeline& pipeline, const ShaderModule* module) {
 		if (!release || !pipeline.pipeline || !pipeline.pipeline_layout) return;
@@ -192,7 +193,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	std::vector<std::function<void(vk::PipelineCache)>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node](vk::PipelineCache cache) {
+		jobs.emplace_back([this, &modules, &node, &dropped_graphics, &dropped_mutex](vk::PipelineCache cache) {
 			std::array<const ShaderModule*, 4> stages {};
 			for (size_t i = 0; i < stages.size(); i++) {
 				const auto found = modules.find(node.first.stage_ids[i]);
@@ -201,7 +202,14 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 				}
 				stages[i] = found->second;
 			}
-			if (SampledDescriptorBudgetFits(stages)) CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
+			if (SampledDescriptorBudgetFits(stages)) {
+				bool restorable = false;
+				CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache, nullptr, &restorable);
+				if (m_release_ahead_graphics && restorable && node.second.pipeline && node.second.pipeline_layout) {
+					std::scoped_lock lock(dropped_mutex);
+					dropped_graphics.push_back(node.first);
+				}
+			}
 		});
 	}
 	for (const auto* module: modules | std::views::values) {
@@ -260,6 +268,26 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: {} pipelines created on {} threads, {}, stamp {:016x}\n", jobs.size(), threads,
 	    shared ? "one shared pipeline cache" : "one pipeline cache per thread", stamp));
+	if (!dropped_graphics.empty()) {
+		std::vector<Pipeline> destroyed;
+		destroyed.reserve(dropped_graphics.size());
+		{
+			std::scoped_lock lock(m_async_mutex);
+			for (const auto& key: dropped_graphics) {
+				if (auto node = m_graphics_pipelines.extract(key); !node.empty()) {
+					destroyed.push_back(node.mapped());
+					m_released_graphics.insert(key);
+				}
+			}
+		}
+		for (auto& pipeline: destroyed) DestroyPreparedPipeline(pipeline);
+		m_released_graphics_stats.released.fetch_add(destroyed.size(), std::memory_order_relaxed);
+		MemoryTelemetry::released_pipelines.fetch_add(destroyed.size(), std::memory_order_relaxed);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: {} graphics pipelines released after saving their binaries; each is created again from "
+		    "the cache at its first draw\n",
+		    destroyed.size()));
+	}
 	if (!dropped.empty()) {
 		std::scoped_lock lock(m_async_mutex);
 		for (const auto* module: dropped) {

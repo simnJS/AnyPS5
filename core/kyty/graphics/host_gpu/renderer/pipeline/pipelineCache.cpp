@@ -2785,8 +2785,20 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              size_t large_manifest_workers, size_t manifest_workers, PipelineRetention retention)
     : m_graphics(graphics), m_image_heap(image_heap), m_compile_compute_pipelines(compile_compute_pipelines),
       m_large_manifest_workers(large_manifest_workers), m_manifest_workers(manifest_workers), m_retention(retention),
+#if defined(ANYPS5_KYTY)
+      m_release_ahead_graphics([] {
+	      const char* value = std::getenv("KYTY_PIPELINE_RELEASE_GRAPHICS");
+	      return value != nullptr && std::string_view(value) == "1";
+      }()),
+#endif
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+#if defined(ANYPS5_KYTY)
+	if (m_release_ahead_graphics) {
+		PipelineCacheLog("[kyty-pipeline-release] releasing ahead-made graphics pipelines after saving their binaries "
+		                 "(compute pipelines stay resident)");
+	}
+#endif
 	if (m_retention == PipelineRetention::ReleaseSaved) {
 		std::error_code error;
 		const auto      directory = shader_store.empty() ? std::filesystem::temp_directory_path(error) : shader_store.parent_path();
@@ -2951,6 +2963,7 @@ PipelineCache::~PipelineCache() {
 		}
 	}
 	LogDriverCompileSummary("session");
+	LogReleasedGraphicsStats("session", m_release_ahead_graphics);
 	for (const auto& optimized: m_optimized_deferred) {
 		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
 	}
@@ -4884,8 +4897,10 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				m_async_pending_compute.erase(job.module->id);
 			}
 		} else {
+			const auto recreate_started = std::chrono::steady_clock::now();
 			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::CachedLibraries);
-			NoteReleasedReuse(cache_hit, "graphics", GraphicsPipelineKeyHash {}(job.key));
+			NoteReleasedGraphicsRecreate(cache_hit, std::chrono::steady_clock::now() - recreate_started,
+			                             GraphicsPipelineKeyHash {}(job.key));
 			const bool ready = cache_hit && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 			if (ready) pipeline.stored = true;
 			{
@@ -5143,7 +5158,7 @@ void PipelineCache::RehydrateReleasedComputeAhead(std::span<const ShaderModule* 
 }
 
 void PipelineCache::RehydrateReleasedGraphicsAhead(uint64_t stage_module_id) {
-	if (m_rehydrate_threads.empty() || stage_module_id == 0u) {
+	if (m_release_ahead_graphics || m_rehydrate_threads.empty() || stage_module_id == 0u) {
 		return;
 	}
 	size_t queued = 0;
@@ -5944,9 +5959,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	}
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedGraphics(key)) {
+		const auto recreate_started = std::chrono::steady_clock::now();
 		Pipeline   created;
 		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
-		NoteReleasedReuse(reused, "graphics", GraphicsPipelineKeyHash {}(key));
+		NoteReleasedGraphicsRecreate(reused, std::chrono::steady_clock::now() - recreate_started,
+		                             GraphicsPipelineKeyHash {}(key));
 		if (reused) {
 			created.stored           = true;
 			auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
@@ -6080,6 +6097,30 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				break;
 			}
 			if (!m_async_pending_graphics.contains(key)) {
+#if defined(ANYPS5_KYTY)
+				if (m_released_graphics.erase(key) != 0) {
+					lock.unlock();
+					const auto recreate_started = std::chrono::steady_clock::now();
+					Pipeline   created;
+					const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
+					NoteReleasedGraphicsRecreate(reused, std::chrono::steady_clock::now() - recreate_started,
+					                             GraphicsPipelineKeyHash {}(key));
+					if (reused) {
+						if (wait_until) {
+							NoteFirstWait(wait_from, true);
+						}
+						created.stored           = true;
+						auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+						m_last_graphics_key      = key;
+						m_last_graphics_pipeline = &ready;
+						NoteUse(ready, stages);
+						NoteFloatModes(ready, key, command.GetShaders());
+						return &ready;
+					}
+					lock.lock();
+					continue;
+				}
+#endif
 				if (!allow_async || m_async_failed_graphics.contains(key)) {
 #if defined(ANYPS5_KYTY)
 					if (allow_async) {
@@ -6370,14 +6411,18 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
                                                                     const std::array<const ShaderModule*, 4>& stages,
                                                                     const HW::Shader& shaders, uint64_t shader_hash,
                                                                     bool released) {
-	Pipeline created;
-	bool     made = false;
+	const auto recreate_started = std::chrono::steady_clock::now();
+	Pipeline   created;
+	bool       made = false;
 	{
 		StallScope stall(*this, "graphics-cache", shader_hash, "generic", false);
 		stall.Stages(stages);
 		made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
 	}
-	if (released) NoteReleasedReuse(made, "graphics", GraphicsPipelineKeyHash {}(key));
+	if (released) {
+		NoteReleasedGraphicsRecreate(made, std::chrono::steady_clock::now() - recreate_started,
+		                             GraphicsPipelineKeyHash {}(key));
+	}
 	{
 		std::scoped_lock lock(m_async_mutex);
 		m_async_pending_graphics.erase(key);

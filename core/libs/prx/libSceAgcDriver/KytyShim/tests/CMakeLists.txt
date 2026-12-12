@@ -1164,6 +1164,37 @@ if(NOT ANYPS5_KYTY_DLL)
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     endif()
 
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineRelease.cpp)
+    if(WIN32)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineRelease.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include"
+                COMPILE_OPTIONS "-fno-extern-tls-init")
+    else()
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineRelease.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include")
+    endif()
+    add_test_executable(kyty_shim_graphics_pipeline_release_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineReleaseMain.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+    target_include_directories(kyty_shim_graphics_pipeline_release_tests PRIVATE
+            ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+    configure_host_test_executable(kyty_shim_graphics_pipeline_release_tests)
+    if(MINGW)
+        target_link_libraries(kyty_shim_graphics_pipeline_release_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_graphics_pipeline_release_tests PRIVATE libSceAgcDriver libkernel libc libzstd_static)
+    add_dependencies(kyty_shim_graphics_pipeline_release_tests agc_frame_replay)
+    add_test(NAME kyty_shim_graphics_pipeline_release
+            COMMAND kyty_shim_graphics_pipeline_release_tests $<TARGET_FILE:agc_frame_replay>)
+    set_tests_properties(kyty_shim_graphics_pipeline_release PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_graphics_pipeline_release: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    if(WIN32)
+        set_property(TEST kyty_shim_graphics_pipeline_release APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+    endif()
+
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GplMultisampleFragment.cpp)
     if(WIN32)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/GplMultisampleFragment.cpp

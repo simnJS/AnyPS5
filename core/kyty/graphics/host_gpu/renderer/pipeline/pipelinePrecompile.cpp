@@ -384,6 +384,7 @@ void PipelineCache::LogStallStats(bool force) {
 	if (m_libraries != nullptr) {
 		m_libraries->LogStats();
 	}
+	LogReleasedGraphicsStats("periodic", force && m_release_ahead_graphics);
 	if (!m_chain_threads.empty()) {
 		const auto prepared = m_chain_prepared.load(std::memory_order_relaxed);
 		const auto failed   = m_chain_failed.load(std::memory_order_relaxed);

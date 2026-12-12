@@ -1124,6 +1124,56 @@ void PipelineCache::NoteReleasedReuse(bool reused, const char* kind, uint64_t ke
 	ManifestLog("[kyty-startup] released_pipeline_missed kind={} key={:016x}", kind, key);
 }
 
+void PipelineCache::NoteReleasedGraphicsRecreate(bool reused, std::chrono::steady_clock::duration elapsed, uint64_t key) {
+	NoteReleasedReuse(reused, "graphics", key);
+	const auto ns = static_cast<uint64_t>(std::max<int64_t>(
+	    0, std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+	if (reused) {
+		m_released_graphics_stats.recreated.fetch_add(1, std::memory_order_relaxed);
+		m_released_graphics_stats.recreate_ns.fetch_add(ns, std::memory_order_relaxed);
+		auto peak = m_released_graphics_stats.recreate_max_ns.load(std::memory_order_relaxed);
+		while (ns > peak &&
+		       !m_released_graphics_stats.recreate_max_ns.compare_exchange_weak(peak, ns, std::memory_order_relaxed)) {
+		}
+		return;
+	}
+	m_released_graphics_stats.recreate_failed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PipelineCache::NoteReleasedGraphicsLibrary() {
+	m_released_graphics_stats.libraries_released.fetch_add(1, std::memory_order_relaxed);
+}
+
+PipelineCache::ReleasedGraphicsCounts PipelineCache::GetReleasedGraphicsCounts() const {
+	const auto load = [](const std::atomic<uint64_t>& value) { return value.load(std::memory_order_relaxed); };
+	return {.released           = load(m_released_graphics_stats.released),
+	        .on_disk            = load(m_released_graphics_stats.on_disk),
+	        .libraries_released = load(m_released_graphics_stats.libraries_released),
+	        .recreated          = load(m_released_graphics_stats.recreated),
+	        .recreate_failed    = load(m_released_graphics_stats.recreate_failed),
+	        .recreate_ns        = load(m_released_graphics_stats.recreate_ns),
+	        .recreate_max_ns    = load(m_released_graphics_stats.recreate_max_ns)};
+}
+
+void PipelineCache::LogReleasedGraphicsStats(const char* when, bool force) {
+	const auto                    counts = GetReleasedGraphicsCounts();
+	const std::array<uint64_t, 5> snapshot {counts.released, counts.on_disk, counts.libraries_released,
+	                                        counts.recreated, counts.recreate_failed};
+	const bool                    any = std::ranges::any_of(snapshot, [](uint64_t value) { return value != 0u; });
+	{
+		std::scoped_lock lock(m_released_graphics_log_mutex);
+		if (!force && (!any || snapshot == m_released_graphics_logged)) return;
+		m_released_graphics_logged = snapshot;
+	}
+	const double total_ms = static_cast<double>(counts.recreate_ns) / 1e6;
+	const double avg_ms   = counts.recreated != 0 ? total_ms / static_cast<double>(counts.recreated) : 0.0;
+	const double max_ms   = static_cast<double>(counts.recreate_max_ns) / 1e6;
+	ManifestLog("[kyty-pipeline-release] when={} setting={} released={} on_disk={} libraries_released={} "
+	            "recreated={} failed={} recreate_ms={:.2f} avg_ms={:.2f} max_ms={:.2f}",
+	            when, m_release_ahead_graphics ? 1 : 0, counts.released, counts.on_disk, counts.libraries_released,
+	            counts.recreated, counts.recreate_failed, total_ms, avg_ms, max_ms);
+}
+
 void PipelineCache::DestroyPreparedPipeline(Pipeline& pipeline) const {
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
@@ -4946,7 +4996,7 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
 		const std::array<const ShaderModule*, 1> used {stage};
 		const bool startup = stage != nullptr ? StartupStages(used) : m_use_order == nullptr;
-		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup &&
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && (!startup || m_release_ahead_graphics) &&
 		    m_libraries->StageOnDisk(job.key, job.stages, job.native)) return;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
 		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
@@ -5023,9 +5073,10 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	Pipeline   pipeline;
 	const auto key_hash = static_cast<uint64_t>(GraphicsPipelineKeyHash {}(key));
 	const auto what     = fmt::format("pipeline {:016x}", key_hash);
-	bool cache_hit = false;
-	bool on_disk   = false;
-	bool admitted  = true;
+	bool cache_hit         = false;
+	bool on_disk           = false;
+	bool binary_restorable = false;
+	bool admitted          = true;
 #if defined(ANYPS5_KYTY)
 	const bool libraries = m_libraries != nullptr && RecordedLibrariesWanted(stages);
 #endif
@@ -5036,7 +5087,13 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	                              key_hash, what, [&] {
 #if defined(ANYPS5_KYTY)
 		if (!resumed) {
-			if (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) {
+			bool wanted_before = false;
+			if (m_release_ahead_graphics) {
+				std::scoped_lock lock(state.mutex);
+				wanted_before = state.graphics_promotion.Wanted(key);
+			}
+			if (m_retention == PipelineRetention::ReleaseSaved ||
+			    (m_release_ahead_graphics && !wanted_before) || !StartupStages(stages)) {
 				Pipeline probe;
 				CreateGraphicsPipelineLayout(m_graphics, probe, key, stages);
 				on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages) ||
@@ -5046,7 +5103,10 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 				if (on_disk) return;
 			}
 			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::CachedLibraries);
-			if (cache_hit) return;
+			if (cache_hit) {
+				binary_restorable = true;
+				return;
+			}
 		}
 #endif
 		{
@@ -5057,7 +5117,9 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		                                [&] { return state.graphics_promotion.Wanted(key); },
 		                                Deferrable(&deferred));
 		admitted          = static_cast<bool>(ticket);
-		if (admitted) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		if (admitted) {
+			CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache, nullptr, &binary_restorable);
+		}
 	}) && admitted;
 	if (deferred) {
 		state.Defer({.run    = [this, key, stages, from_assets, stored, manifest_index](const std::stop_token& token) {
@@ -5066,10 +5128,6 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		             .wanted = [&state, key] { return state.graphics_promotion.Wanted(key); }});
 		return;
 	}
-	{
-		std::scoped_lock lock(state.mutex);
-		state.graphics_promotion.End(key);
-	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created || on_disk) {
 		if (!stored) StorePipeline(key);
@@ -5077,23 +5135,38 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		if (created && !cache_hit) NoteCreatedPipeline(start);
 	}
 #if defined(ANYPS5_KYTY)
-	const bool release =
-	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
+	bool release = false;
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
 #if defined(ANYPS5_KYTY)
+		bool wanted = false;
+		{
+			std::scoped_lock manifest_lock(state.mutex);
+			wanted = state.graphics_promotion.Wanted(key);
+			state.graphics_promotion.End(key);
+		}
+		const bool release_ahead = m_release_ahead_graphics && !wanted && binary_restorable;
+		release = on_disk ||
+		          (created && (m_retention == PipelineRetention::ReleaseSaved || release_ahead ||
+		                       (cache_hit && !StartupStages(stages))));
 		if (release) {
 			m_released_graphics.insert(key);
-			const uint64_t anchor = stages[3] != nullptr ? stages[3]->id : (stages[0] != nullptr ? stages[0]->id : 0u);
-			if (anchor != 0u) {
-				m_released_graphics_by_stage[anchor].push_back({key, stages});
+			if (!m_release_ahead_graphics) {
+				const uint64_t anchor = stages[3] != nullptr ? stages[3]->id : (stages[0] != nullptr ? stages[0]->id : 0u);
+				if (anchor != 0u) {
+					m_released_graphics_by_stage[anchor].push_back({key, stages});
+				}
 			}
 		} else if (created) {
 			m_async_ready.try_emplace(key, pipeline);
 			if (cache_hit) m_cached_ready_graphics.insert(key);
 		} else if (ran) {
 #else
+		{
+			std::scoped_lock manifest_lock(state.mutex);
+			state.graphics_promotion.End(key);
+		}
 		if (created) {
 			m_async_ready.try_emplace(key, pipeline);
 		} else if (ran) {
@@ -5106,7 +5179,12 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	}
 #if defined(ANYPS5_KYTY)
 	if (release) {
-		if (created) DestroyPreparedPipeline(pipeline);
+		if (created) {
+			DestroyPreparedPipeline(pipeline);
+			m_released_graphics_stats.released.fetch_add(1, std::memory_order_relaxed);
+		} else if (on_disk) {
+			m_released_graphics_stats.on_disk.fetch_add(1, std::memory_order_relaxed);
+		}
 		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
@@ -5415,6 +5493,7 @@ void PipelineCache::ManifestProgress(bool force) {
 	ManifestLog("Pipeline manifest: {} pipelines found in the cache and released until their first use; the pipelines "
 	            "of the {} shaders of the last session's first minute stay created",
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);
+	LogReleasedGraphicsStats(idle ? "manifest-idle" : "manifest-stop", m_release_ahead_graphics);
 #endif
 	LogSrtWalkers(idle ? "when the manifest is idle" : "when the manifest stops");
 }

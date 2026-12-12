@@ -698,6 +698,17 @@ public:
 		         known = 0, refused = 0, dropped = 0;
 	};
 	[[nodiscard]] SubmitAheadCounts GetSubmitAheadCounts() const;
+	struct ReleasedGraphicsCounts {
+		uint64_t released           = 0;
+		uint64_t on_disk            = 0;
+		uint64_t libraries_released = 0;
+		uint64_t recreated          = 0;
+		uint64_t recreate_failed    = 0;
+		uint64_t recreate_ns        = 0;
+		uint64_t recreate_max_ns    = 0;
+	};
+	[[nodiscard]] ReleasedGraphicsCounts GetReleasedGraphicsCounts() const;
+	[[nodiscard]] bool                   ReleaseAheadGraphics() const { return m_release_ahead_graphics; }
 #endif
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] static bool NarrowProgramLock();
@@ -901,8 +912,12 @@ private:
 	const size_t m_large_manifest_workers;
 	const size_t m_manifest_workers;
 	const PipelineRetention m_retention;
+#if defined(ANYPS5_KYTY)
+	const bool m_release_ahead_graphics;
+#endif
 	std::shared_ptr<SpirvSpill> m_spill;
 	friend struct PipelineCacheTestAccess;
+	friend struct GraphicsPipelineReleaseTestAccess;
 	[[nodiscard]] size_t ManifestWorkerCount() const;
 	CacheMap<ProgramKey, Program, ProgramKeyHash> m_program_cache KYTY_GUARDED_BY(m_program_lock);
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
@@ -1136,6 +1151,20 @@ private:
 	[[nodiscard]] bool TakeReleasedGraphics(const GraphicsPipelineKey& key);
 	[[nodiscard]] bool TakeReleasedCompute(uint64_t module_id);
 	void               NoteReleasedReuse(bool reused, const char* kind, uint64_t key);
+	void               NoteReleasedGraphicsRecreate(bool reused, std::chrono::steady_clock::duration elapsed, uint64_t key);
+	void               NoteReleasedGraphicsLibrary();
+	void               LogReleasedGraphicsStats(const char* when, bool force = false);
+	struct ReleasedGraphicsStats {
+		std::atomic<uint64_t> released {0};
+		std::atomic<uint64_t> on_disk {0};
+		std::atomic<uint64_t> libraries_released {0};
+		std::atomic<uint64_t> recreated {0};
+		std::atomic<uint64_t> recreate_failed {0};
+		std::atomic<uint64_t> recreate_ns {0};
+		std::atomic<uint64_t> recreate_max_ns {0};
+	} m_released_graphics_stats;
+	std::mutex              m_released_graphics_log_mutex;
+	std::array<uint64_t, 5> m_released_graphics_logged {};
 	void               DestroyPreparedPipeline(Pipeline& pipeline) const;
 	size_t             ReleaseCachedReadyPipelines();
 	void               RehydrateReleasedComputeAhead(std::span<const ShaderModule* const> modules);
@@ -1509,7 +1538,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache,
-                            bool*                                      restored = nullptr);
+                            bool*                                      restored   = nullptr,
+                            bool*                                      restorable = nullptr);
 enum class ComputePipelineCacheMode { Full, Lookup, KnownMiss, Probe };
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,

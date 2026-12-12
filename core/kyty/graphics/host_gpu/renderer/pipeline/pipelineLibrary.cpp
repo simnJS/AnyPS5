@@ -614,12 +614,14 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		const auto local = m_graphics.GetLocalMemoryUsage();
 		return local.target != 0 && local.usage > local.target;
 	}();
+	bool release_ahead = false;
 	{
 		std::lock_guard lock(m_mutex);
 		if (!library->recorded || library->kept || library->linked) {
 			return true;
 		}
-		if (!vram_pressure && m_recorded_kept < RecordedKept) {
+		release_ahead = m_cache.ReleaseAheadGraphics() && library->result.restorable && Restorable();
+		if (!release_ahead && !vram_pressure && m_recorded_kept < RecordedKept) {
 			library->kept = true;
 			m_recorded_kept++;
 			return true;
@@ -630,11 +632,16 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 			return true;
 		}
 		released       = std::exchange(library->result, {});
-		library->state  = Library::State::Failed;
+		library->state = Library::State::Failed;
 		part.erase(found);
 	}
 	DestroyLibrary(m_graphics.device, released);
-	m_recorded_over.fetch_add(1, std::memory_order_relaxed);
+	if (release_ahead) {
+		m_released.fetch_add(1, std::memory_order_relaxed);
+		m_cache.NoteReleasedGraphicsLibrary();
+	} else {
+		m_recorded_over.fetch_add(1, std::memory_order_relaxed);
+	}
 	return true;
 }
 
