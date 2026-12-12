@@ -289,6 +289,19 @@ bool RoutedRoundTrip(const GraphicContext& graphics, const GuestMirror& mirror, 
 	});
 }
 
+void CheckTexelView(const GraphicContext& graphics, const GuestMirror& mirror, uint64_t address,
+                    vk::Buffer expected, uint64_t expected_offset) {
+	const auto storage = mirror.StorageForView(address, sizeof(uint32_t));
+	Require(storage.buffer == expected && storage.offset == expected_offset && storage.bytes == sizeof(uint32_t),
+	        "a typed view selects the expected buffer and local offset");
+	const vk::BufferViewCreateInfo info {.buffer = storage.buffer, .format = vk::Format::eR32Uint,
+	                                     .offset = storage.offset, .range = storage.bytes};
+	vk::BufferView view;
+	Require(graphics.device.createBufferView(&info, nullptr, &view) == vk::Result::eSuccess,
+	        "Vulkan accepts a typed view at the selected local offset");
+	graphics.device.destroyBufferView(view);
+}
+
 void CheckThreeStorageBuffers(GraphicContext& graphics) {
 	constexpr auto bank = GuestMirror::WindowSize;
 	const std::array sizes {3 * bank};
@@ -391,6 +404,12 @@ int SplitBuffers() {
 	Require(mirror.ContiguousSize(tail, 2 * block) == block &&
 	            mirror.ContiguousSize(chunk, block) == block,
 	        "a contiguous buffer range ends at the storage boundary");
+	Require(!mirror.StorageForView(tail, 2 * block).buffer, "a view cannot cross the storage boundary");
+	Require(!mirror.StorageForView(chunk, 0).buffer, "a view cannot be empty");
+	Require(!mirror.StorageForView(capacity, sizeof(uint32_t)).buffer, "a view cannot start beyond the mirror");
+	CheckTexelView(graphics, mirror, tail, left.buffer, tail);
+	CheckTexelView(graphics, mirror, chunk, right.buffer, 0);
+	CheckTexelView(graphics, mirror, end, last.buffer, end - chunk);
 	const vk::BufferDeviceAddressInfo from_left {.buffer = left.buffer};
 	const vk::BufferDeviceAddressInfo from_right {.buffer = right.buffer};
 	Require(left.address == graphics.device.getBufferAddress(&from_left) + tail &&
