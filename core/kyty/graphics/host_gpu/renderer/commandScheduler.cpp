@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
@@ -906,6 +907,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
 
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::BeforeSubmit(*this);
 	if (m_frame_timer != nullptr) [[unlikely]] m_frame_timer->OnSubmit(m_command.Handle());
+	m_command.EndRendering();
+	if (this == &m_context.GetCommandScheduler()) {
+		m_context.GetClockTimestamps().OnSubmit(m_command.Handle());
+	}
 	m_command.End();
 	const auto     tick = m_master.NextTick();
 	m_master.NoteIssued(tick);

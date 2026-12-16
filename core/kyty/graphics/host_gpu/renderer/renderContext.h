@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/clockTimestamps.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
@@ -102,6 +103,7 @@ public:
 	IndirectWriteTables& GetIndirectWriteTables() { return m_indirect_write_tables; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+	ClockTimestamps&    GetClockTimestamps() noexcept { return m_clock_timestamps; }
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); }
 	LodStatsCounter&    GetLodStats() { return m_lod_stats; }
 
@@ -236,6 +238,7 @@ private:
 	StrictWatch               m_strict_watch {m_page_manager};
 	IndirectWriteTables       m_indirect_write_tables {*this};
 	OcclusionQueries          m_occlusion_queries {*this};
+	ClockTimestamps           m_clock_timestamps {*this};
 	LodStatsCounter           m_lod_stats {*this};
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	std::shared_timed_mutex   m_teardown_mutex;

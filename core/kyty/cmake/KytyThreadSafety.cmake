@@ -1,6 +1,7 @@
 set(KYTY_THREAD_SAFETY_ERROR_SOURCES
     graphics/host_gpu/memoryTracker.cpp
     graphics/host_gpu/pageManager.cpp
+    graphics/host_gpu/renderer/clockTimestamps.cpp
     graphics/host_gpu/renderer/commandScheduler.cpp
     graphics/host_gpu/renderer/cache/textureCache.cpp
     graphics/host_gpu/renderer/pipeline/pipelineCache.cpp

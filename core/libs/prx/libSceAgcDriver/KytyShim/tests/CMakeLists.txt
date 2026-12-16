@@ -300,6 +300,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_shader_wait_poll PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             LABELS "cross_queue_order"
             PASS_REGULAR_EXPRESSION "kyty_shim_shader_wait_poll: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_clock_release_mem_batch
+             COMMAND kyty_shim_cross_queue_label_order_tests clock-release-mem-batch)
+    set_tests_properties(kyty_shim_clock_release_mem_batch PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_clock_release_mem_batch: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/OrderedReadback.cpp)
     add_test_executable(kyty_shim_ordered_readback_tests ${CMAKE_CURRENT_SOURCE_DIR}/OrderedReadbackMain.cpp)
     configure_host_test_executable(kyty_shim_ordered_readback_tests)

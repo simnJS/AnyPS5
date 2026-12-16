@@ -2268,7 +2268,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		    LibKernel::Memory::FindBackingPointer(dst_address, num_bytes) != nullptr) {
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			scheduler.DeferPriorityOperation([this, address, num_bytes, done] {
-				const auto value = Sync::ReadReferenceClock();
+				const auto value = m_renderer.GetClockTimestamps().FallbackNow();
 				m_renderer.WriteFromCompletion(address, &value, num_bytes);
 				done();
 				g_deferred_labels.fetch_sub(1, std::memory_order_release);
@@ -2289,7 +2289,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 #if defined(ANYPS5_KYTY)
 		SettlePendingLabels(scheduler, dst_address, num_bytes);
 #endif
-		const auto value = Sync::ReadReferenceClock();
+		const auto value = m_renderer.GetClockTimestamps().FallbackNow();
 		m_renderer.PrepareGpuWrite(address, num_bytes);
 		std::memcpy(address, &value, num_bytes);
 		LibKernel::Memory::NoteEmulatorWrite(dst_address, num_bytes);
@@ -4424,12 +4424,32 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			NoteLabelAddress(vaddr);
 #endif
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+			if (data_sel == 3) {
+				if (auto stamp = m_renderer.GetClockTimestamps().Record(CurrentBuffer().Handle())) {
+					auto write_clock = [this, address, batch = std::move(stamp->batch), index = stamp->index,
+					                    publication] {
+						const uint64_t value = m_renderer.GetClockTimestamps().Resolve(*batch, index);
+						m_renderer.WriteFromCompletion(address, &value, sizeof(value));
+						g_deferred_labels.fetch_sub(1, std::memory_order_release);
+						if (publication) {
+							publication->store(true, std::memory_order_release);
+							m_pipeline->NotifyLabelProgress();
+						}
+					};
+					GetScheduler().DeferPriorityOperation(std::move(write_clock), vaddr, size);
+					if (interrupt) {
+						DeferEopInterrupt(interrupt_context_id);
+					}
+					return;
+				}
+			}
 			auto write_deferred = [this, address, data, data_sel, publication] {
 				if (data_sel == 1) {
 					const auto value = static_cast<uint32_t>(data);
 					m_renderer.WriteFromCompletion(address, &value, sizeof(value));
 				} else {
-					const uint64_t value = data_sel == 3 ? Sync::ReadReferenceClock() : data;
+					const uint64_t value =
+					    data_sel == 3 ? m_renderer.GetClockTimestamps().FallbackNow() : data;
 					m_renderer.WriteFromCompletion(address, &value, sizeof(value));
 				}
 				g_deferred_labels.fetch_sub(1, std::memory_order_release);
@@ -4509,7 +4529,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			write_label(&value, sizeof(value));
 			break;
 		}
-		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
+		case 3: data = m_renderer.GetClockTimestamps().FallbackNow(); [[fallthrough]];
 		case 2: write_label(&data, sizeof(data)); break;
 		case 5: {
 			GetScheduler().Finish();

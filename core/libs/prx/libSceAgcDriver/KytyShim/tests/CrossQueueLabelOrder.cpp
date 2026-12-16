@@ -2115,8 +2115,227 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeClockReleaseMemBatch(GraphicContext& graphics) {
+	constexpr uint64_t Mapped     = 0x10000;
+	constexpr uint32_t BatchCount = 8;
+	constexpr uint32_t LargeCount = 520;
+	constexpr uint32_t DoneValue  = 0x77665544u;
+	void*              raw        = nullptr;
+	Require(sceKernelMapFlexibleMemory(&raw, Mapped, 0x03, 0) == 0 && raw != nullptr,
+	        "could not map clock release_mem test memory");
+	std::memset(raw, 0, Mapped);
+
+	const auto base_addr       = reinterpret_cast<uint64_t>(raw);
+	const auto batch_clocks_va = base_addr;
+	const auto batch_done_va   = base_addr + 0x100;
+	const auto wait_clock_va   = base_addr + 0x108;
+	const auto wait_done_va    = base_addr + 0x110;
+	const auto cond_clock_va   = base_addr + 0x118;
+	const auto cond_done_va    = base_addr + 0x120;
+	const auto read_clock_va   = base_addr + 0x128;
+	const auto large_clocks_va = base_addr + 0x1000;
+	const auto large_done_va   = base_addr + 0x3000;
+
+	const auto low  = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+	const auto append_release = [&](std::vector<uint32_t>& cmd, uint32_t data_sel, uint64_t addr, uint32_t val) {
+		cmd.push_back(KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0));
+		cmd.push_back(0x528u);
+		cmd.push_back((data_sel << 29u) | (3u << 24u));
+		cmd.push_back(low(addr));
+		cmd.push_back(high(addr));
+		cmd.push_back(val);
+		cmd.push_back(0u);
+		cmd.push_back(0u);
+	};
+	const auto read_u32 = [](uint64_t addr) {
+		uint32_t value = 0;
+		Require(Libs::LibKernel::Memory::TryReadBacking(addr, &value, sizeof(value)),
+		        "could not read clock test 32-bit word");
+		return value;
+	};
+	const auto read_u64 = [](uint64_t addr) {
+		uint64_t value = 0;
+		Require(Libs::LibKernel::Memory::TryReadBacking(addr, &value, sizeof(value)),
+		        "could not read clock test 64-bit word");
+		return value;
+	};
+
+	const char* failure       = nullptr;
+	uint64_t    batch_submits = 0;
+	uint64_t    large_submits = 0;
+
+	{
+		RenderContext renderer(graphics);
+		renderer.MapMemory(base_addr, Mapped);
+		renderer.InitializeGpu(nullptr);
+		auto&      gpu                = renderer.GetGpu();
+		auto&      scheduler          = renderer.GetCommandScheduler();
+		auto&      buffers            = renderer.GetBufferCache();
+		const bool timestamps_enabled = renderer.GetClockTimestamps().Enabled();
+
+		std::vector<uint32_t> batch_cmd;
+		batch_cmd.reserve(BatchCount * 8u + 8u);
+		for (uint32_t i = 0; i < BatchCount; ++i) {
+			append_release(batch_cmd, 3u, batch_clocks_va + uint64_t {i} * sizeof(uint64_t), 0u);
+		}
+		append_release(batch_cmd, 1u, batch_done_va, DoneValue);
+
+		uint64_t before_batch = 0;
+		gpu.SendCommandSync([&] { before_batch = scheduler.CurrentTick(); });
+		gpu.Submit(batch_cmd);
+		gpu.WaitForIdle();
+		uint64_t after_batch = 0;
+		gpu.SendCommandSync([&] {
+			scheduler.DrainPriorityOperations();
+			after_batch = scheduler.CurrentTick();
+		});
+		batch_submits = after_batch - before_batch;
+
+		std::vector<uint64_t> batch_clocks(BatchCount, 0);
+		for (uint32_t i = 0; i < BatchCount; ++i) {
+			batch_clocks[i] = read_u64(batch_clocks_va + uint64_t {i} * sizeof(uint64_t));
+		}
+		const auto batch_done = read_u32(batch_done_va);
+		if (batch_done != DoneValue) {
+			failure = "batched clock release_mem did not complete trailing marker";
+		} else if (timestamps_enabled && batch_submits > 2) {
+			std::fprintf(stderr, "batch_submits=%llu\n", static_cast<unsigned long long>(batch_submits));
+			failure = "data_sel == 3 release_mem triggered per-packet Vulkan submits";
+		} else {
+			for (uint32_t i = 0; i < BatchCount; ++i) {
+				const uint64_t cur = batch_clocks[i];
+				if (cur == 0) {
+					failure = "batched clock release_mem wrote zero timestamp";
+					break;
+				}
+				if (i > 0 && cur < batch_clocks[i - 1]) {
+					failure = "batched clock release_mem timestamps were not monotonic";
+					break;
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			const std::vector<uint32_t> wait_cmd {
+			    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x528u, (3u << 29u) | (3u << 24u),
+			    low(wait_clock_va), high(wait_clock_va), 0u, 0u, 0u,
+			    KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), 0x14u,
+			    low(wait_clock_va), high(wait_clock_va), 0u, 0u, UINT32_MAX, UINT32_MAX, 0u,
+			    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(wait_done_va), high(wait_done_va), DoneValue,
+			};
+			gpu.Submit(wait_cmd);
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (read_u32(wait_done_va) != DoneValue && std::chrono::steady_clock::now() < deadline) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			const uint32_t wait_done = read_u32(wait_done_va);
+			if (wait_done != DoneValue) {
+				failure = "WAIT_REG_MEM_64 on data_sel == 3 clock address did not complete";
+			} else {
+				gpu.WaitForIdle();
+				const uint64_t wait_clock = read_u64(wait_clock_va);
+				if (wait_clock == 0 || wait_clock < batch_clocks[BatchCount - 1]) {
+					failure = "WAIT_REG_MEM_64 observed zero or non-monotonic clock value";
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			const std::vector<uint32_t> cond_cmd {
+			    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x528u, (3u << 29u) | (3u << 24u),
+			    low(cond_clock_va), high(cond_clock_va), 0u, 0u, 0u,
+			    KYTY_PM4(5, Pm4::IT_COND_EXEC, 0), low(cond_clock_va), high(cond_clock_va), 0u, 5u,
+			    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(cond_done_va), high(cond_done_va), DoneValue,
+			};
+			gpu.Submit(cond_cmd);
+			gpu.WaitForIdle();
+			gpu.SendCommandSync([&] { scheduler.DrainPriorityOperations(); });
+			const uint32_t cond_done  = read_u32(cond_done_va);
+			const uint64_t cond_clock = read_u64(cond_clock_va);
+			const uint64_t wait_clock = read_u64(wait_clock_va);
+			if (cond_done != DoneValue || cond_clock == 0 || cond_clock < wait_clock) {
+				failure = "COND_EXEC on data_sel == 3 clock address did not observe monotonic non-zero clock";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> read_cmd;
+			append_release(read_cmd, 3u, read_clock_va, 0u);
+			gpu.Submit(read_cmd);
+			gpu.WaitForIdle();
+			buffers.ReadMemory(read_clock_va, sizeof(uint64_t), false, true);
+			const uint64_t read_clock = read_u64(read_clock_va);
+			const uint64_t cond_clock = read_u64(cond_clock_va);
+			gpu.WaitForIdle();
+			if (read_clock == 0 || read_clock < cond_clock) {
+				failure = "BufferCache::ReadMemory on data_sel == 3 clock address observed zero or stale clock";
+			}
+		}
+
+		if (failure == nullptr) {
+			std::vector<uint32_t> large_cmd;
+			large_cmd.reserve(LargeCount * 8u + 8u);
+			for (uint32_t i = 0; i < LargeCount; ++i) {
+				append_release(large_cmd, 3u, large_clocks_va + uint64_t {i} * sizeof(uint64_t), 0u);
+			}
+			append_release(large_cmd, 1u, large_done_va, DoneValue);
+
+			uint64_t before_large = 0;
+			gpu.SendCommandSync([&] { before_large = scheduler.CurrentTick(); });
+			gpu.Submit(large_cmd);
+			gpu.WaitForIdle();
+			uint64_t after_large = 0;
+			gpu.SendCommandSync([&] {
+				scheduler.DrainPriorityOperations();
+				after_large = scheduler.CurrentTick();
+			});
+			large_submits = after_large - before_large;
+
+			const auto large_done = read_u32(large_done_va);
+			if (large_done != DoneValue) {
+				failure = "multi-block clock release_mem did not complete";
+			} else if (timestamps_enabled && large_submits > 2) {
+				std::fprintf(stderr, "large_submits=%llu\n", static_cast<unsigned long long>(large_submits));
+				failure = "multi-block clock release_mem batch triggered extra Vulkan submits";
+			} else {
+				uint64_t prev = 0;
+				for (uint32_t i = 0; i < LargeCount; ++i) {
+					const uint64_t cur = read_u64(large_clocks_va + uint64_t {i} * sizeof(uint64_t));
+					if (cur == 0) {
+						failure = "multi-block clock release_mem wrote zero timestamp";
+						break;
+					}
+					if (i > 0 && cur < prev) {
+						failure = "multi-block clock release_mem timestamps were not monotonic";
+						break;
+					}
+					prev = cur;
+				}
+			}
+		}
+
+		gpu.WaitForIdle();
+		renderer.UnmapMemory(base_addr, Mapped);
+		gpu.WaitForIdle();
+		renderer.ShutdownGpu();
+	}
+
+	Require(sceKernelMunmap(base_addr, Mapped) == 0, "could not unmap clock release_mem test memory");
+	if (failure == nullptr) {
+		std::printf("kyty_shim_clock_release_mem_batch: batch_submits=%llu large_submits=%llu monotonic=1\n",
+		            static_cast<unsigned long long>(batch_submits),
+		            static_cast<unsigned long long>(large_submits));
+	}
+	return failure;
+}
+
 }
 
 extern "C" int RunKytyShaderWaitPollTest() {
 	return RunProbe("kyty_shim_shader_wait_poll", ProbeShaderWaitPoll);
+}
+
+extern "C" int RunKytyClockReleaseMemBatchTest() {
+	return RunProbe("kyty_shim_clock_release_mem_batch", ProbeClockReleaseMemBatch);
 }

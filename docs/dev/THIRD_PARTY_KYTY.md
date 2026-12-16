@@ -558,7 +558,7 @@ points: on Stray at 4,240 draws a frame, depths 1, 4, 8 and 16 give 56.2, 56.5, 
 images; Subnautica gives 208.6 and 212.7 at depths 1 and 8 (`notes/stray-perf-cpu.md`). `KYTY_SUSPEND_POINT_DEPTH=1`
 restores KytyPS5's behaviour; a value outside 1 to 64 stops the emulator with a message naming the variable.
 
-Each end-of-pipe label is published on the priority completion queue of its own command buffer. Occlusion dumps and labels become visible in submission order across queues. A reference-clock request closes its command buffer so its callback samples the requested boundary. A later host write or PM4 decision that overlaps a pending label observes its producer first.
+Each end-of-pipe label is published on the priority completion queue of its own command buffer. Occlusion dumps and labels become visible in submission order across queues. A deferable `RELEASE_MEM` reference-clock request records a bottom-of-pipe Vulkan timestamp query and resolves it to the reference clock on tick completion without closing the command buffer, falling back to closing the command buffer when host query reset or timestamps are unavailable or the timestamp pools are full. A later host write or PM4 decision that overlaps a pending label observes its producer first.
 
 With `KYTY_LABELS_AROUND_GPU_WRITES=1` (the default), a 32-bit or 64-bit immediate-value label on a GPU-written page
 uses the GPU mirror when the range supports it. The execute thread drains before writing labels the mirror cannot
