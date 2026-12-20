@@ -1406,6 +1406,9 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
+	if (m_download_images.empty()) {
+		m_has_download_images.store(false, std::memory_order_release);
+	}
 	image.pending_htile_clear.store(false, std::memory_order_release);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
@@ -1779,6 +1782,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 			return;
 		}
 		m_download_images.insert(id);
+		m_has_download_images.store(true, std::memory_order_release);
 		return;
 	}
 	if (image.depth_id || info.data.Empty() || !CanDownload(image)) {
@@ -1787,6 +1791,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	if (info.data.size < LazyReadbackBytes &&
 	    m_readback_consumers.contains(ReadbackConsumerKey(info))) {
 		m_download_images.insert(id);
+		m_has_download_images.store(true, std::memory_order_release);
 		return;
 	}
 	ArmLazyReadback(image);
@@ -3855,6 +3860,9 @@ void TextureCache::ParkImage(ImageId id) {
 	ReleaseDepthCopies(id);
 	ReleaseDepthFeedbackCopy(id);
 	m_download_images.erase(id);
+	if (m_download_images.empty()) {
+		m_has_download_images.store(false, std::memory_order_release);
+	}
 	image.pending_htile_clear.store(false, std::memory_order_release);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		const auto meta = m_surface_metas.find(image.info.metadata.range.address);
@@ -6648,6 +6656,9 @@ bool TextureCache::WriteBackImages() {
 }
 
 bool TextureCache::DownloadQueuedImages() {
+	if (!m_has_download_images.load(std::memory_order_acquire)) {
+		return false;
+	}
 	Common::ScopedLock lock {m_lock};
 	bool             downloaded = false;
 	for (const auto id: m_download_images) {
@@ -6656,6 +6667,7 @@ bool TextureCache::DownloadQueuedImages() {
 		}
 	}
 	m_download_images.clear();
+	m_has_download_images.store(false, std::memory_order_release);
 	return downloaded;
 }
 
