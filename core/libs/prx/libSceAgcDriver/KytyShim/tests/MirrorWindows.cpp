@@ -2735,6 +2735,197 @@ const char* CheckRefreshableHolesFastPath(GraphicContext& graphics, uint64_t add
 	return failure;
 }
 
+const char* CheckDirectHoleSurvivesBackingEpoch(GraphicContext& graphics) {
+#ifdef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	constexpr uint64_t Direct     = 0xa400000000;
+	constexpr uint64_t Bytes      = uint64_t {16} << 20u;
+	constexpr uint64_t TailAt     = uint64_t {12} << 20u;
+	constexpr uint64_t HoleOffset = uint64_t {6} << 20u;
+	constexpr uint64_t LateWord   = 0x5eed5eed12345678ull;
+	const auto         limit      = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t            physical   = -1;
+	if (limit < static_cast<int64_t>(4 * Bytes) ||
+	    sceKernelAllocateDirectMemory(limit - static_cast<int64_t>(4 * Bytes), limit, Bytes, 0x10000u, 0, &physical) != 0) {
+		return "could not allocate direct memory for the direct-hole epoch fixture";
+	}
+	void* mapped = reinterpret_cast<void*>(Direct);
+	if (sceKernelMapDirectMemory(&mapped, Bytes, CpuReadWrite, 0x10, physical, 0) != 0 ||
+	    reinterpret_cast<uint64_t>(mapped) != Direct) {
+		sceKernelReleaseDirectMemory(physical, Bytes);
+		return "could not map direct memory for the direct-hole epoch fixture";
+	}
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache = renderer.GetBufferCache();
+	const auto* view  = cache.GetGuestHostView();
+	const auto  verify = [&]() -> const char* {
+		if (view == nullptr || !view->Enabled()) return nullptr;
+		if (!cache.GetGuestMirror()->Holds(Direct, Bytes)) return "direct-hole epoch fixture lies outside the guest mirror";
+		*reinterpret_cast<volatile uint64_t*>(Direct) = 0x1111222233334444ull;
+		*reinterpret_cast<volatile uint64_t*>(Direct + TailAt) = 0x5555666677778888ull;
+		if (!renderer.MapMemory(Direct, Bytes)) return "could not admit the direct-hole epoch fixture";
+		renderer.PrepareBda(false, true);
+		if (view->Lookup(Direct) == 0 || !view->HasRefreshableHoles() || view->Lookup(Direct + HoleOffset) != 0) {
+			return nullptr;
+		}
+		const auto epoch_before = Libs::LibKernel::Memory::BackingEpoch();
+		void*      extra        = nullptr;
+		if (sceKernelMapFlexibleMemory(&extra, 0x10000u, CpuReadWrite, 0) != 0 || extra == nullptr) {
+			return "could not map flexible memory to bump BackingEpoch";
+		}
+		if (sceKernelMunmap(reinterpret_cast<uint64_t>(extra), 0x10000u) != 0) {
+			return "could not unmap flexible memory after bumping BackingEpoch";
+		}
+		if (Libs::LibKernel::Memory::BackingEpoch() == epoch_before) {
+			return "unrelated flexible map/unmap did not bump BackingEpoch";
+		}
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		const auto checks = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (checks.checked != 0 || checks.kept == 0) {
+			return "unrelated BackingEpoch bump forced re-querying a direct-file hole";
+		}
+		if (view->Lookup(Direct + HoleOffset) != 0) {
+			return "unrelated BackingEpoch bump imported an untouched direct-file hole";
+		}
+		*reinterpret_cast<volatile uint64_t*>(Direct + HoleOffset) = LateWord;
+		renderer.PrepareBda(false, true);
+		const auto page = view->Lookup(Direct + HoleOffset);
+		if (page == 0) return "writing to a direct-file hole after BackingEpoch bump was not imported";
+		AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+		reader.Record(scheduler, page, sizeof(uint64_t));
+		Finish(scheduler);
+		const auto words = reader.Words(sizeof(uint64_t));
+		if (std::memcmp(words.data(), &LateWord, sizeof(LateWord)) != 0) {
+			return "imported direct-file hole word did not match the guest write";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	renderer.UnmapMemory(Direct, Bytes);
+	Finish(scheduler);
+	if (sceKernelMunmap(Direct, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap direct memory for the direct-hole epoch fixture";
+	}
+	if (sceKernelReleaseDirectMemory(physical, Bytes) != 0 && failure == nullptr) {
+		failure = "could not release direct memory for the direct-hole epoch fixture";
+	}
+	return failure;
+#endif
+}
+
+const char* CheckHoleIdCarryAndAba(GraphicContext& graphics) {
+#ifdef _WIN32
+	static_cast<void>(graphics);
+	return nullptr;
+#else
+	constexpr uint64_t AddrA      = 0xa400000000;
+	constexpr uint64_t AddrB      = 0xa404000000;
+	constexpr uint64_t Bytes      = uint64_t {16} << 20u;
+	constexpr uint64_t TailAt     = uint64_t {12} << 20u;
+	constexpr uint64_t HoleOffset = uint64_t {6} << 20u;
+	const auto         limit      = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t            phys_a     = -1;
+	int64_t            phys_b     = -1;
+	if (limit < static_cast<int64_t>(8 * Bytes) ||
+	    sceKernelAllocateDirectMemory(limit - static_cast<int64_t>(4 * Bytes), limit, Bytes, 0x10000u, 0, &phys_a) != 0) {
+		return "could not allocate direct memory A for the hole-id carry fixture";
+	}
+	if (sceKernelAllocateDirectMemory(limit - static_cast<int64_t>(8 * Bytes), limit - static_cast<int64_t>(4 * Bytes),
+	                                  Bytes, 0x10000u, 0, &phys_b) != 0) {
+		sceKernelReleaseDirectMemory(phys_a, Bytes);
+		return "could not allocate direct memory B for the hole-id carry fixture";
+	}
+	void* map_a = reinterpret_cast<void*>(AddrA);
+	if (sceKernelMapDirectMemory(&map_a, Bytes, CpuReadWrite, 0x10, phys_a, 0) != 0 ||
+	    reinterpret_cast<uint64_t>(map_a) != AddrA) {
+		sceKernelReleaseDirectMemory(phys_b, Bytes);
+		sceKernelReleaseDirectMemory(phys_a, Bytes);
+		return "could not map direct memory A for the hole-id carry fixture";
+	}
+	void* map_b = reinterpret_cast<void*>(AddrB);
+	if (sceKernelMapDirectMemory(&map_b, Bytes, CpuReadWrite, 0x10, phys_b, 0) != 0 ||
+	    reinterpret_cast<uint64_t>(map_b) != AddrB) {
+		sceKernelMunmap(AddrA, Bytes);
+		sceKernelReleaseDirectMemory(phys_b, Bytes);
+		sceKernelReleaseDirectMemory(phys_a, Bytes);
+		return "could not map direct memory B for the hole-id carry fixture";
+	}
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto&       cache = renderer.GetBufferCache();
+	const auto* view  = cache.GetGuestHostView();
+	bool        a_ctx = false;
+	bool        b_ctx = false;
+	const auto  verify = [&]() -> const char* {
+		if (view == nullptr || !view->Enabled()) return nullptr;
+		if (!cache.GetGuestMirror()->Holds(AddrA, Bytes) || !cache.GetGuestMirror()->Holds(AddrB, Bytes)) {
+			return "hole-id carry fixture lies outside the guest mirror";
+		}
+		*reinterpret_cast<volatile uint64_t*>(AddrA)          = 0x1111222233334444ull;
+		*reinterpret_cast<volatile uint64_t*>(AddrA + TailAt) = 0x5555666677778888ull;
+		*reinterpret_cast<volatile uint64_t*>(AddrB)          = 0xaaaabbbbccccddddull;
+		*reinterpret_cast<volatile uint64_t*>(AddrB + TailAt) = 0xeeeeffff00001111ull;
+		if (!renderer.MapMemory(AddrA, Bytes)) return "could not admit range A for the hole-id carry fixture";
+		a_ctx = true;
+		if (!renderer.MapMemory(AddrB, Bytes)) return "could not admit range B for the hole-id carry fixture";
+		b_ctx = true;
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		const auto init_checks = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (view->Lookup(AddrA) == 0 || view->Lookup(AddrB) == 0 || !view->HasRefreshableHoles() ||
+		    view->Lookup(AddrA + HoleOffset) != 0 || view->Lookup(AddrB + HoleOffset) != 0 || init_checks.checked == 0) {
+			return nullptr;
+		}
+		renderer.UnmapMemory(AddrB, Bytes);
+		b_ctx = false;
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		const auto carry_checks = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (carry_checks.checked != 0 || carry_checks.kept == 0) {
+			return "forgetting unrelated range B forced re-querying untouched hole A";
+		}
+		renderer.UnmapMemory(AddrA, Bytes);
+		a_ctx = false;
+		if (!renderer.MapMemory(AddrA, Bytes)) return "could not re-admit range A for the hole-id ABA test";
+		a_ctx = true;
+		static_cast<void>(MirrorWindowsTestAccess::TakeHoleChecks(cache));
+		renderer.PrepareBda(false, true);
+		const auto aba_checks = MirrorWindowsTestAccess::TakeHoleChecks(cache);
+		if (aba_checks.checked == 0) {
+			return "re-importing range A at the same address reused stale hole metadata";
+		}
+		return nullptr;
+	};
+	const auto* failure = verify();
+	if (b_ctx) renderer.UnmapMemory(AddrB, Bytes);
+	if (a_ctx) renderer.UnmapMemory(AddrA, Bytes);
+	Finish(scheduler);
+	if (sceKernelMunmap(AddrB, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap direct memory B for the hole-id carry fixture";
+	}
+	if (sceKernelMunmap(AddrA, Bytes) != 0 && failure == nullptr) {
+		failure = "could not unmap direct memory A for the hole-id carry fixture";
+	}
+	if (sceKernelReleaseDirectMemory(phys_b, Bytes) != 0 && failure == nullptr) {
+		failure = "could not release direct memory B for the hole-id carry fixture";
+	}
+	if (sceKernelReleaseDirectMemory(phys_a, Bytes) != 0 && failure == nullptr) {
+		failure = "could not release direct memory A for the hole-id carry fixture";
+	}
+	return failure;
+#endif
+}
+
 void SetHeapBudgetCap(const char* mib) {
 #ifdef _WIN32
 	_putenv_s("KYTY_HOST_IMPORT_BUDGET_MB", mib == nullptr ? "" : mib);
@@ -3165,6 +3356,8 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	}
 	if (refreshable_holes_only) {
 		const auto* failure = CheckRefreshableHolesFastPath(graphics, address);
+		if (failure == nullptr) failure = CheckDirectHoleSurvivesBackingEpoch(graphics);
+		if (failure == nullptr) failure = CheckHoleIdCarryAndAba(graphics);
 #ifdef _WIN32
 		if (failure == nullptr && (segmented || sparse_mode == "observe")) {
 			failure = CheckWindowsSparseDirectImport(graphics, segmented);
