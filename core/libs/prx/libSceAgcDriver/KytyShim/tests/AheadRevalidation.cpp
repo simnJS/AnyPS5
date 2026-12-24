@@ -546,7 +546,8 @@ void DeferredHeapAcquisition() {
 }
 
 void ManyPagesAndGenerationReset() {
-	constexpr size_t                                           PageCount = 24;
+	static_assert(sizeof(GuestReadLog) <= 256u);
+	constexpr size_t                                           PageCount = 48;
 	alignas(4096) static std::array<std::array<uint32_t, 1024>, PageCount> pages {};
 	for (size_t i = 0; i < PageCount; ++i) {
 		pages[i][0] = static_cast<uint32_t>(0x1000u + i);
@@ -559,15 +560,15 @@ void ManyPagesAndGenerationReset() {
 		log.RecordLoad(reinterpret_cast<uint64_t>(&pages[i][1]), pages[i][1], IR::NoFlatSlot);
 	}
 	Check(log.StillValid() && log.Stale() == StaleRead::None,
-	      "revalidation succeeds across more than eight distinct guest pages");
+	      "revalidation succeeds across forty-eight distinct guest pages");
 	Check(log.StillValid() && log.Stale() == StaleRead::None,
 	      "repeated revalidation succeeds across generation advances");
-	pages[19][1] ^= 0xffu;
+	pages[41][1] ^= 0xffu;
 	Check(!log.StillValid() && log.Stale() == StaleRead::CpuWrite,
 	      "mutating a high-index page invalidates revalidation");
-	pages[19][1] ^= 0xffu;
+	pages[41][1] ^= 0xffu;
 	log.Clear();
-	log.RecordLoad(reinterpret_cast<uint64_t>(&pages[19][1]), pages[19][1], IR::NoFlatSlot);
+	log.RecordLoad(reinterpret_cast<uint64_t>(&pages[41][1]), pages[41][1], IR::NoFlatSlot);
 	Check(log.StillValid() && log.Stale() == StaleRead::None,
 	      "revalidation after Clear accepts fresh reads on previously checked pages");
 }
@@ -660,6 +661,31 @@ void MultiStageGraphicsFlatLoadRevalidation() {
 	      "disabling gpu_flat_loads refreshes all slots on CPU");
 }
 
+void DeferredHeapRequestStorage() {
+	Libs::Graphics::DeferredHeapRequest req;
+	const std::array<uint32_t, 6> small_kinds {1u, 2u, 3u, 4u, 5u, 6u};
+	req.SetFixedKinds(small_kinds);
+	Check(req.extra_kinds.empty() && req.FixedKinds().size() == 6u && req.FixedKinds()[5] == 6u,
+	      "DeferredHeapRequest stores up to 6 fixed kinds inline");
+	const std::array<uint32_t, 8> large_kinds {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+	req.SetFixedKinds(large_kinds);
+	Check(req.FixedKinds().size() == 8u && req.FixedKinds()[7] == 8u,
+	      "DeferredHeapRequest spills >6 fixed kinds cleanly");
+	req.SetFixedKinds(small_kinds);
+	Check(req.extra_kinds.empty() && req.FixedKinds().size() == 6u,
+	      "DeferredHeapRequest resets spilled fixed kinds when shrinking back inline");
+
+	IR::DescriptorValue single {.dword_count = 8u};
+	single.dwords[0] = 0xdeadbeefu;
+	req.SetValues(std::span(&single, 1u));
+	Check(req.extra_values.empty() && req.Values().size() == 1u && req.SingleValue() != nullptr &&
+	          req.SingleValue()->dwords[0] == 0xdeadbeefu,
+	      "DeferredHeapRequest stores single descriptor value inline");
+	const std::array<IR::DescriptorValue, 2> pair {single, single};
+	req.SetValues(pair);
+	Check(req.Values().size() == 2u && req.SingleValue() == nullptr,
+	      "DeferredHeapRequest spills multi-descriptor values cleanly");
+}
 }
 
 extern "C" int RunKytyAheadRevalidationTest() {
@@ -674,6 +700,7 @@ extern "C" int RunKytyAheadRevalidationTest() {
 	DeferredHeapAcquisition();
 	ManyPagesAndGenerationReset();
 	MultiStageGraphicsFlatLoadRevalidation();
+	DeferredHeapRequestStorage();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_ahead_revalidation: %d failures\n", g_failures);
 		return 1;
