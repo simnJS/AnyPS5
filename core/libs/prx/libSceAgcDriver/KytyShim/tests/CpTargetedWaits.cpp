@@ -930,6 +930,101 @@ const char* ProbeStaleCpuDirtyImageAllowsLabelCoalescing(GraphicContext& graphic
 	return failure;
 }
 
+const char* ProbeSetPredicationSkipsUnrelatedLabelDrain(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 2 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for predication label test");
+	const auto base      = reinterpret_cast<uint64_t>(guest);
+	const auto label     = base + 0x100u;
+	const auto pred_addr = base + 0x200u;
+	const auto cond_addr = base + 0x280u;
+	const auto sentinel  = base + 0x300u;
+	const ScopeExit free_guest {[&] { (void)sceKernelMunmap(base, 2 * Page); }};
+	const std::vector<uint8_t> zeros(2 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 2 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		uint64_t tick_before = 0;
+		uint64_t tick_after  = 0;
+		gpu.SendCommandSync([&] { tick_before = renderer.GetCommandScheduler().CurrentTick(); });
+		std::vector<uint32_t> cmd;
+		for (uint32_t v = 1u; v <= 4u; ++v) {
+			AppendReleaseMem32(cmd, label, v);
+			AppendWaitRegMem32Equal(cmd, label, v);
+			AppendSetPredication32NonZero(cmd, 0u, pred_addr);
+			AppendClearPredication(cmd);
+		}
+		AppendWriteData32(cmd, sentinel, 0xCAFEu);
+		gpu.Submit(cmd);
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { tick_after = renderer.GetCommandScheduler().CurrentTick(); });
+		if (tick_after - tick_before > 2u) {
+			failure = "SET_PREDICATION forced unnecessary label drain flushes on clean backing";
+		} else if (FinishAndReadWord(renderer, sentinel) != 0xCAFEu) {
+			failure = "predication clear and clean backing predication did not preserve sentinel write";
+		}
+
+		WriteBackingWord(pred_addr, 0u);
+		WriteBackingWord(sentinel, 0u);
+		std::vector<uint32_t> cmd2;
+		AppendReleaseMem32(cmd2, pred_addr, 1u);
+		AppendWaitRegMem32Equal(cmd2, pred_addr, 1u);
+		AppendSetPredication32NonZero(cmd2, 1u, pred_addr);
+		AppendWriteData32(cmd2, sentinel, 0xBEEFu, true);
+		AppendClearPredication(cmd2);
+		gpu.Submit(cmd2);
+		gpu.WaitForIdle();
+		if (failure == nullptr && FinishAndReadWord(renderer, sentinel) != 0xBEEFu) {
+			failure = "predicated WRITE_DATA did not observe pending write to predicate address";
+		}
+
+		WriteBackingWord(pred_addr, 0u);
+		WriteBackingWord(sentinel, 0x1111u);
+		std::vector<uint32_t> cmd3;
+		AppendSetPredication32NonZero(cmd3, 1u, pred_addr);
+		AppendWriteData32(cmd3, sentinel, 0xBAD0u, true);
+		AppendClearPredication(cmd3);
+		gpu.Submit(cmd3);
+		gpu.WaitForIdle();
+		if (failure == nullptr && FinishAndReadWord(renderer, sentinel) != 0x1111u) {
+			failure = "predicated WRITE_DATA was not skipped when predicate word was zero";
+		}
+
+		WriteBackingWord(cond_addr, 0u);
+		WriteBackingWord(sentinel, 0x1111u);
+		uint64_t cond_before = 0;
+		uint64_t cond_after  = 0;
+		gpu.SendCommandSync([&] { cond_before = renderer.GetCommandScheduler().CurrentTick(); });
+		std::vector<uint32_t> cmd4;
+		for (uint32_t v = 1u; v <= 4u; ++v) {
+			AppendReleaseMem32(cmd4, label, 10u + v);
+			AppendWaitRegMem32Equal(cmd4, label, 10u + v);
+			AppendCondExec32EqualZero(cmd4, cond_addr, 5u);
+			AppendWriteData32(cmd4, sentinel, 0xDEAD0000u + v);
+		}
+		gpu.Submit(cmd4);
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { cond_after = renderer.GetCommandScheduler().CurrentTick(); });
+		if (failure == nullptr && cond_after - cond_before > 2u) {
+			failure = "COND_EXEC forced unnecessary label drain flushes on clean backing";
+		} else if (failure == nullptr && FinishAndReadWord(renderer, sentinel) != 0x1111u) {
+			failure = "COND_EXEC did not skip WRITE_DATA when condition word was zero";
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -960,6 +1055,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeStaleCpuDirtyImageAllowsLabelCoalescing(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeSetPredicationSkipsUnrelatedLabelDrain(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
