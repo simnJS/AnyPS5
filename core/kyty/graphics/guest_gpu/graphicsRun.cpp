@@ -637,6 +637,23 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 		ExecuteSync([this, begin, size] { SettlePendingLabels(m_renderer.GetCommandScheduler(), begin, size); });
 	}
 #endif
+	if (m_untracked_guest_write > m_executed.Load()) {
+		WaitForExecution(m_untracked_guest_write);
+	}
+	auto& buffers = m_renderer.GetBufferCache();
+	if (GuestRange {begin, size}.Valid() && buffers.MayBeGpuModified(begin, size) &&
+	    buffers.IsRegionGpuModified(begin, size) &&
+	    OrderedSequence(begin, begin + size) <= m_executed.Load() &&
+	    !m_renderer.GetCommandScheduler().HasPendingGuestOperations(begin, size) &&
+	    !m_renderer.GetTextureCache().IsRegionGpuModified(begin, size) &&
+	    !buffers.IndirectWritesPending() &&
+	    (buffers.NeverGpuWritten(begin, size) ||
+	     (buffers.NoGpuBytesNow(begin, size) && !buffers.HasGpuDirtyBytes(begin, size)))) {
+		if (const auto* backing = LibKernel::Memory::FindBackingPointer(begin, size)) {
+			CopyFromGuest(value, backing, size);
+			return;
+		}
+	}
 	CopyFromGuest(value, address, size);
 }
 
@@ -2505,10 +2522,16 @@ void GuestGpu::ThreadRun(void* data) {
 					if (!std::exchange(gpu->m_label_progress, false)) {
 						const bool poll_external = std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
 							if (queue.empty()) return false;
-							if (queue.front().execution.m_register_read) return false;
-							const auto& probe = queue.front().execution.m_wait_probe;
-							return !probe || probe->result.load(std::memory_order_acquire) !=
-							                     Pm4Execution::WaitResult::Pending;
+							const auto& ex = queue.front().execution;
+							if (ex.m_register_read || ex.m_packet_wait_sequence != 0 ||
+							    (!ex.m_buffer_stack.empty() && ex.m_buffer_stack.back().indirect &&
+							     ex.m_buffer_stack.back().fetch_sequence != 0)) {
+								return false;
+							}
+							const auto& probe = ex.m_wait_probe;
+							return !probe || (probe->execution_sequence == 0 &&
+							                  probe->result.load(std::memory_order_acquire) !=
+							                      Pm4Execution::WaitResult::Pending);
 						});
 						KYTY_FRAME_STAGE(WaitLabel);
 						if (poll_external) {
@@ -2517,8 +2540,36 @@ void GuestGpu::ThreadRun(void* data) {
 							gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 						}
 					}
+					const uint64_t executed = gpu->m_executed.Load();
 					for (auto& queue: gpu->m_queues) {
-						if (!queue.empty()) {
+						if (queue.empty()) continue;
+						const auto& ex     = queue.front().execution;
+						uint64_t    target = 0;
+						if (ex.m_register_read != nullptr) {
+							target = ex.m_register_read->sequence;
+						} else if (ex.m_packet_wait_sequence != 0) {
+							target = ex.m_packet_wait_sequence;
+						} else if (!ex.m_buffer_stack.empty() && ex.m_buffer_stack.back().indirect &&
+						           ex.m_buffer_stack.back().fetch_sequence != 0) {
+							target = ex.m_buffer_stack.back().fetch_sequence;
+						} else if (ex.m_wait_probe && ex.m_wait_probe->execution_sequence != 0) {
+							target = ex.m_wait_probe->execution_sequence;
+						}
+						if (target != 0 && executed < target) {
+							auto armed = gpu->m_notify_execution.load(std::memory_order_relaxed);
+							while (target < armed &&
+							       !gpu->m_notify_execution.compare_exchange_weak(
+							           armed, target, std::memory_order_release,
+							           std::memory_order_relaxed)) {
+							}
+							std::atomic_thread_fence(std::memory_order_seq_cst);
+							if (gpu->m_executed.Load() >= target) {
+								queue.front().blocked = false;
+							} else {
+								queue.front().blocked = true;
+								gpu->m_exec_wait_skips.fetch_add(1, std::memory_order_relaxed);
+							}
+						} else {
 							queue.front().blocked = false;
 						}
 					}
@@ -2790,6 +2841,7 @@ bool GuestGpu::Process(Submission& submission) {
 			m_batch_open |= submission.execution.MadeProgress();
 			const auto& execution = submission.execution;
 			const bool waiting_for_sample = execution.m_wait_probe || execution.m_register_read ||
+			    execution.m_packet_wait_sequence != 0 ||
 			    execution.m_label_flush_queued ||
 			    (!execution.m_buffer_stack.empty() && execution.m_buffer_stack.back().fetch_sequence != 0);
 			const bool waiting_on_host = execution.m_wait_probe &&
@@ -2890,6 +2942,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	execution.m_yield         = false;
 	execution.m_made_progress = false;
 	execution.m_label_flush_queued = false;
+	execution.m_packet_wait_sequence = 0;
 
 	struct ExecutionScope {
 		explicit ExecutionScope(Pm4Execution& execution) { g_current_execution = &execution; }
@@ -3080,6 +3133,43 @@ void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	Common::FrameProfile::Count(static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendLt100Us) + bucket));
 }
 
+const uint32_t* CommandProcessor::ReadCleanPacketBackingOrWait(const uint32_t* packet, uint64_t bytes,
+                                                               uint64_t& wait_sequence) const {
+	wait_sequence = 0;
+	if (m_pipeline == nullptr || packet == nullptr || bytes == 0) {
+		return nullptr;
+	}
+	const auto address = reinterpret_cast<uint64_t>(packet);
+	if (!GuestRange {address, bytes}.Valid()) {
+		return nullptr;
+	}
+	auto& buffers = m_renderer.GetBufferCache();
+	if (!buffers.MayBeGpuModified(address, bytes) || !buffers.IsRegionGpuModified(address, bytes)) {
+		return nullptr;
+	}
+	const auto executed = m_pipeline->m_executed.Load();
+	const auto req      = std::max(m_pipeline->OrderedSequence(address, address + bytes),
+	                               m_pipeline->m_untracked_guest_write);
+	if (GetScheduler().HasPendingGuestOperations(address, bytes) ||
+	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) ||
+	    buffers.IndirectWritesPending()) {
+		return nullptr;
+	}
+	const bool clean = buffers.NeverGpuWritten(address, bytes) ||
+	                   (buffers.NoGpuBytesNow(address, bytes) && !buffers.HasGpuDirtyBytes(address, bytes));
+	if (!clean) {
+		return nullptr;
+	}
+	const auto* backing = static_cast<const uint32_t*>(LibKernel::Memory::FindBackingPointer(address, bytes));
+	if (backing == nullptr) {
+		return nullptr;
+	}
+	if (req > executed) {
+		wait_sequence = req;
+		return nullptr;
+	}
+	return backing;
+}
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	const auto note_progress = [&] {
@@ -3087,6 +3177,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (g_gpu_state != nullptr) g_gpu_state->NoteProgress();
 	};
 	while (!execution.m_buffer_stack.empty()) {
+		execution.m_packet_wait_sequence = 0;
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
 		}
@@ -3113,7 +3204,15 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());
 		const auto        remaining_dw  = total_dw - cursor.offset_dw;
-		const auto        packet_header = packet[0];
+		uint64_t wait_seq = 0;
+		const auto* const header_backing = ReadCleanPacketBackingOrWait(packet, sizeof(uint32_t), wait_seq);
+		if (wait_seq != 0) {
+			execution.m_packet_wait_sequence = wait_seq;
+			m_pipeline->NotifyAfterExecution(wait_seq);
+			SuspendPm4();
+			return;
+		}
+		const auto        packet_header  = header_backing != nullptr ? *header_backing : packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		execution.m_current_opcode = opcode;
 
@@ -3129,7 +3228,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (remaining_dw < 2) {
 			static std::atomic<uint32_t> tail_log_count {0};
 			if (tail_log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
-				LOGF("CP: trailing dword 0x%08" PRIx32 " at offset=0x%05" PRIx32 "\n", packet[0],
+				LOGF("CP: trailing dword 0x%08" PRIx32 " at offset=0x%05" PRIx32 "\n", packet_header,
 				     total_dw - remaining_dw);
 			}
 			execution.m_register_read.reset();
@@ -3146,10 +3245,71 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     cursor.offset_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
+		const auto raw_packet_dw = std::min(KYTY_PM4_LEN(packet_header), remaining_dw);
+		bool uconfig_needs_guest = opcode == Pm4::IT_SET_UCONFIG_REG_INDEX;
+		if (opcode == Pm4::IT_SET_UCONFIG_REG) {
+			if (raw_packet_dw < 2) {
+				uconfig_needs_guest = true;
+			} else {
+				const auto* const payload0_backing =
+				    ReadCleanPacketBackingOrWait(packet + 1, sizeof(uint32_t), wait_seq);
+				if (wait_seq != 0) {
+					execution.m_packet_wait_sequence = wait_seq;
+					m_pipeline->NotifyAfterExecution(wait_seq);
+					SuspendPm4();
+					return;
+				}
+				const uint32_t payload0 = payload0_backing != nullptr ? *payload0_backing : packet[1];
+				if (payload0 == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
+				    (KYTY_PM4_R(packet_header) == 1u || IsAsyncComputeQueue())) {
+					if (raw_packet_dw < 3) {
+						uconfig_needs_guest = true;
+					} else {
+						const auto* const payload1_backing =
+						    ReadCleanPacketBackingOrWait(packet + 2, sizeof(uint32_t), wait_seq);
+						if (wait_seq != 0) {
+							execution.m_packet_wait_sequence = wait_seq;
+							m_pipeline->NotifyAfterExecution(wait_seq);
+							SuspendPm4();
+							return;
+						}
+						const uint32_t payload1 = payload1_backing != nullptr ? *payload1_backing : packet[2];
+						const uint32_t tag = payload1 & 0xff000000u;
+						uconfig_needs_guest =
+						    (tag == Pm4::USERDATA_TAG_FLIP || tag == Pm4::USERDATA_TAG_WAIT_FLIP_DONE);
+					}
+				}
+			}
+		}
+		const bool needs_guest_ptr =
+		    opcode == Pm4::IT_REWIND ||
+		    opcode == Pm4::IT_DRAW_INDIRECT ||
+		    opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
+		    uconfig_needs_guest ||
+		    opcode == Pm4::IT_WRITE_DATA ||
+		    (opcode == Pm4::IT_NOP &&
+		     (KYTY_PM4_R(packet_header) == 0x17u || KYTY_PM4_R(packet_header) == 0x06u)) ||
+		    (ComputeDispatchTrace::Enabled() &&
+		     (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT));
+		const uint64_t pkt_addr  = reinterpret_cast<uint64_t>(packet);
+		const uint64_t pkt_bytes = uint64_t {raw_packet_dw} * sizeof(uint32_t);
+		const bool crosses_page  = ((pkt_addr ^ (pkt_addr + pkt_bytes - 1u)) & ~(TRACKER_PAGE_SIZE - 1u)) != 0;
+		const auto* const packet_backing =
+		    (!needs_guest_ptr && (header_backing != nullptr || crosses_page))
+		        ? ReadCleanPacketBackingOrWait(packet, pkt_bytes, wait_seq)
+		        : nullptr;
+		if (wait_seq != 0) {
+			execution.m_packet_wait_sequence = wait_seq;
+			m_pipeline->NotifyAfterExecution(wait_seq);
+			SuspendPm4();
+			return;
+		}
+		const auto* const read_packet = packet_backing != nullptr ? packet_backing : packet;
+
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw > remaining_dw);
-			if (m_draw_observer != nullptr) m_draw_observer->ObservePacket(opcode, packet, packet_dw, true);
+			if (m_draw_observer != nullptr) m_draw_observer->ObservePacket(opcode, read_packet, packet_dw, true);
 			execution.m_register_read.reset();
 			execution.m_wait_probe.reset();
 			ResumePm4(execution);
@@ -3158,7 +3318,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
-		const auto* const view = StageIndirectRegisters(opcode, packet, std::min(KYTY_PM4_LEN(packet_header), remaining_dw));
+		const auto* const view = StageIndirectRegisters(opcode, read_packet, raw_packet_dw);
 		if (view == nullptr) {
 			SuspendPm4();
 			return;
@@ -3166,7 +3326,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		auto handler = g_cp_op_func[opcode];
 		if (m_draw_observer != nullptr) {
-			m_draw_observer->ObservePacket(opcode, view, std::min(KYTY_PM4_LEN(packet_header), remaining_dw), false);
+			m_draw_observer->ObservePacket(opcode, view, raw_packet_dw, false);
 		}
 
 		if (handler == nullptr) {
@@ -3212,6 +3372,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			return;
 		}
 		execution.m_register_read.reset();
+		execution.m_packet_wait_sequence = 0;
 		execution.m_wait_probe.reset();
 		ResumePm4(execution);
 		cursor.offset_dw += packet_dw;

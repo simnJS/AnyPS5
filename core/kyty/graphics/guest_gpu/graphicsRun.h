@@ -257,6 +257,7 @@ private:
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
 	size_t                        m_pending_first = 0;
 	size_t                        m_pending_count = 0;
+	std::atomic_uint64_t          m_exec_wait_skips = 0;
 	void                          NotifyAfterExecution(uint64_t sequence);
 	void                          ForgetPublishedWrites();
 	const GuestWrite*             FindPendingWrite(uint64_t address, uint64_t size);
@@ -287,6 +288,7 @@ private:
 
 	friend class CommandProcessor;
 	friend class ReadbackExecutorGate;
+	friend struct GuestGpuExecWaitTestAccess;
 };
 
 class ReadbackExecutorGate final {
