@@ -253,10 +253,32 @@ private:
 		m_queue_ordered[m_current_queue] =
 		    std::max(m_queue_ordered[m_current_queue], m_queue_ordered[source_queue]);
 	}
-	static constexpr size_t PendingWriteCapacity = 16384;
+	static constexpr size_t   PendingWriteCapacity       = 16384;
+	static constexpr size_t   PendingWriteFilterBits     = 12;
+	static constexpr uint64_t PendingWritePageShift      = 12;
+	static constexpr uint64_t PendingWriteMaxFilterPages = 64;
+	static constexpr size_t   PendingWriteCompactMin     = 64;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
-	size_t                        m_pending_first = 0;
-	size_t                        m_pending_count = 0;
+	std::unique_ptr<std::array<uint32_t, size_t {1} << PendingWriteFilterBits>> m_pending_filter;
+	size_t                        m_pending_first        = 0;
+	size_t                        m_pending_count        = 0;
+	uint32_t                      m_pending_wide_count   = 0;
+	size_t                        m_pending_compact_size = PendingWriteCompactMin;
+	uint64_t                      m_pending_scan_count   = 0;
+	static constexpr uint64_t PendingWriteEnd(uint64_t address, uint64_t size) noexcept {
+		return size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	}
+	static constexpr size_t PendingWriteFilterSlot(uint64_t page) noexcept {
+		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - PendingWriteFilterBits));
+	}
+	static constexpr size_t NextPendingCompactSize(size_t live) noexcept {
+		return live <= PendingWriteCompactMin ? PendingWriteCompactMin
+		                                      : live + std::max(PendingWriteCompactMin, live / 2u);
+	}
+	void                          CountPendingWrite(const GuestWrite& write, int delta) noexcept;
+	[[nodiscard]] bool            MayOverlapPendingWrite(uint64_t begin, uint64_t end) const noexcept;
+	void                          CompactPublishedWrites();
+	[[nodiscard]] uint64_t        BaseOrderedSequence() const noexcept;
 	void                          NotifyAfterExecution(uint64_t sequence);
 	void                          ForgetPublishedWrites();
 	const GuestWrite*             FindPendingWrite(uint64_t address, uint64_t size);
@@ -287,6 +309,7 @@ private:
 
 	friend class CommandProcessor;
 	friend class ReadbackExecutorGate;
+	friend struct GuestGpuPendingWriteTestAccess;
 };
 
 class ReadbackExecutorGate final {

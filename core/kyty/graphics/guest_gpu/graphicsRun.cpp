@@ -183,6 +183,7 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 	m_gfx_cp->Reset();
 	if (m_pipelined) {
 		m_pending_writes = std::make_unique<GuestWrite[]>(PendingWriteCapacity);
+		m_pending_filter = std::make_unique<std::array<uint32_t, size_t {1} << PendingWriteFilterBits>>();
 		m_gfx_cp->AttachPipeline(this);
 		m_executor = std::jthread([this] { ExecutionThread(); });
 		if (m_resolving) {
@@ -334,18 +335,91 @@ bool GuestGpu::PostReadbackCommand(Common::UniqueFunction<void>&& command) {
 	return true;
 }
 
+void GuestGpu::CountPendingWrite(const GuestWrite& write, int delta) noexcept {
+	if (write.size == 0 || !m_pending_filter) {
+		return;
+	}
+	const auto first_page = write.address >> PendingWritePageShift;
+	const auto last_page  = (PendingWriteEnd(write.address, write.size) - 1u) >> PendingWritePageShift;
+	if (last_page - first_page >= PendingWriteMaxFilterPages) {
+		m_pending_wide_count = static_cast<uint32_t>(static_cast<int64_t>(m_pending_wide_count) + delta);
+		return;
+	}
+	for (auto page = first_page; page <= last_page; page++) {
+		(*m_pending_filter)[PendingWriteFilterSlot(page)] += static_cast<uint32_t>(delta);
+	}
+}
+
+bool GuestGpu::MayOverlapPendingWrite(uint64_t begin, uint64_t end) const noexcept {
+	if (m_pending_count == 0 || begin >= end) {
+		return false;
+	}
+	if (m_pending_wide_count != 0 || !m_pending_filter) {
+		return true;
+	}
+	const auto first_page = begin >> PendingWritePageShift;
+	const auto last_page  = (end - 1u) >> PendingWritePageShift;
+	if (last_page - first_page >= PendingWriteMaxFilterPages) {
+		return true;
+	}
+	for (auto page = first_page; page <= last_page; page++) {
+		if ((*m_pending_filter)[PendingWriteFilterSlot(page)] != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GuestGpu::CompactPublishedWrites() {
+	size_t kept = 0;
+	for (size_t i = 0; i < m_pending_count; i++) {
+		const size_t src = (m_pending_first + i) % PendingWriteCapacity;
+		if (IsPublished(m_pending_writes[src])) {
+			CountPendingWrite(m_pending_writes[src], -1);
+			m_pending_writes[src] = {};
+			continue;
+		}
+		if (kept != i) {
+			const size_t dst = (m_pending_first + kept) % PendingWriteCapacity;
+			m_pending_writes[dst] = std::move(m_pending_writes[src]);
+			m_pending_writes[src] = {};
+		}
+		kept++;
+	}
+	m_pending_count = kept;
+	if (kept == 0) {
+		m_pending_first = 0;
+	}
+	m_pending_compact_size = NextPendingCompactSize(m_pending_count);
+}
+
+uint64_t GuestGpu::BaseOrderedSequence() const noexcept {
+	const uint64_t needed = std::max(
+	    m_cp_ordered,
+	    g_current_execution != nullptr
+	        ? m_queue_ordered[m_current_queue]
+	        : *std::max_element(m_queue_ordered.begin(), m_queue_ordered.end()));
+	return std::min(needed, m_emitted);
+}
+
 uint64_t GuestGpu::OrderedSequence(uint64_t begin, uint64_t end) {
 	EXIT_IF(!g_cp_thread);
-	ForgetPublishedWrites();
 	uint64_t needed = std::max(
 	    m_cp_ordered,
 	    g_current_execution != nullptr
 	        ? m_queue_ordered[m_current_queue]
 	        : *std::max_element(m_queue_ordered.begin(), m_queue_ordered.end()));
-	for (size_t i = 0; i < m_pending_count; i++) {
-		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
-		if (write.address < end && begin < write.address + write.size && !IsPublished(write)) {
-			needed = std::max(needed, write.sequence);
+	if (MayOverlapPendingWrite(begin, end)) {
+		ForgetPublishedWrites();
+		if (MayOverlapPendingWrite(begin, end)) {
+			m_pending_scan_count++;
+			for (size_t i = 0; i < m_pending_count; i++) {
+				const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
+				if (write.address < end && begin < PendingWriteEnd(write.address, write.size) &&
+				    !IsPublished(write)) {
+					needed = std::max(needed, write.sequence);
+				}
+			}
 		}
 	}
 	return std::min(needed, m_emitted);
@@ -364,13 +438,19 @@ uint64_t GuestGpu::UnorderedForwardLimit(uint64_t begin, uint64_t limit) {
 	if (limit <= begin) {
 		return begin;
 	}
+	if (!MayOverlapPendingWrite(begin, limit)) {
+		return limit;
+	}
 	ForgetPublishedWrites();
+	if (!MayOverlapPendingWrite(begin, limit)) {
+		return limit;
+	}
 	for (size_t i = 0; i < m_pending_count; i++) {
 		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
 		if (write.size == 0 || IsPublished(write)) {
 			continue;
 		}
-		const auto write_end = UINT64_MAX - write.address < write.size ? UINT64_MAX : write.address + write.size;
+		const auto write_end = PendingWriteEnd(write.address, write.size);
 		if (write.address < limit && begin < write_end) {
 			const auto stop = Common::AlignDown(write.address, TRACKER_PAGE_SIZE);
 			if (stop <= begin) {
@@ -569,19 +649,43 @@ bool GuestGpu::IsPublished(const GuestWrite& write) const {
 }
 
 void GuestGpu::ForgetPublishedWrites() {
+	bool popped = false;
 	while (m_pending_count != 0 && IsPublished(m_pending_writes[m_pending_first])) {
+		CountPendingWrite(m_pending_writes[m_pending_first], -1);
 		m_pending_writes[m_pending_first] = {};
 		m_pending_first = (m_pending_first + 1) % PendingWriteCapacity;
 		m_pending_count--;
+		popped = true;
+	}
+	if (m_pending_count == 0) {
+		m_pending_first = 0;
+	}
+	if (popped) {
+		m_pending_compact_size = std::min(m_pending_compact_size, NextPendingCompactSize(m_pending_count));
+	}
+	if (m_pending_count > m_pending_compact_size ||
+	    (m_pending_wide_count != 0 && m_pending_count <= PendingWriteCompactMin)) {
+		CompactPublishedWrites();
 	}
 }
 
 const GuestGpu::GuestWrite* GuestGpu::FindPendingWrite(uint64_t address, uint64_t size) {
+	if (size == 0 || m_pending_count == 0) {
+		return nullptr;
+	}
+	const auto end = PendingWriteEnd(address, size);
+	if (!MayOverlapPendingWrite(address, end)) {
+		return nullptr;
+	}
 	ForgetPublishedWrites();
-	const auto end = address + size;
+	if (!MayOverlapPendingWrite(address, end)) {
+		return nullptr;
+	}
+	m_pending_scan_count++;
 	for (size_t i = m_pending_count; i-- > 0;) {
 		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
-		if (write.address < end && address < write.address + write.size && !IsPublished(write)) {
+		if (write.address < end && address < PendingWriteEnd(write.address, write.size) &&
+		    !IsPublished(write)) {
 			return &write;
 		}
 	}
@@ -591,20 +695,29 @@ const GuestGpu::GuestWrite* GuestGpu::FindPendingWrite(uint64_t address, uint64_
 void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
                               std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source,
                               std::shared_ptr<const std::vector<uint32_t>> owned) {
+	if (size == 0) {
+		return;
+	}
 	ForgetPublishedWrites();
 	GuestWrite write {.sequence = sequence, .address = address, .size = size,
 	                 .queue = m_current_queue, .source = source, .publication = std::move(publication)};
 	if (IsPublished(write)) return;
 	if (m_pending_count == PendingWriteCapacity) {
-		WaitForExecution(m_pending_writes[m_pending_first].sequence);
-		ForgetPublishedWrites();
+		CompactPublishedWrites();
 		if (m_pending_count == PendingWriteCapacity) {
-			ExecuteSync([this] {
-				auto& scheduler = m_renderer.GetCommandScheduler();
-				scheduler.Wait(scheduler.CurrentTick());
-				scheduler.DrainPriorityOperations();
-			});
+			WaitForExecution(m_pending_writes[m_pending_first].sequence);
 			ForgetPublishedWrites();
+			if (m_pending_count == PendingWriteCapacity) {
+				ExecuteSync([this] {
+					auto& scheduler = m_renderer.GetCommandScheduler();
+					scheduler.Wait(scheduler.CurrentTick());
+					scheduler.DrainPriorityOperations();
+				});
+				ForgetPublishedWrites();
+				if (m_pending_count == PendingWriteCapacity) {
+					CompactPublishedWrites();
+				}
+			}
 		}
 	}
 	if (owned) {
@@ -615,8 +728,10 @@ void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size
 		std::memcpy(write.value, value, size);
 	}
 	EXIT_IF(m_pending_count == PendingWriteCapacity);
-	m_pending_writes[(m_pending_first + m_pending_count) % PendingWriteCapacity] = std::move(write);
+	const size_t slot = (m_pending_first + m_pending_count) % PendingWriteCapacity;
+	m_pending_writes[slot] = std::move(write);
 	m_pending_count++;
+	CountPendingWrite(m_pending_writes[slot], 1);
 	if (OtherQueueWaitsOn(address, size)) NotifyLabelProgress();
 }
 
@@ -2976,8 +3091,8 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 		m_indirect_packet[2] = static_cast<uint32_t>(staged >> 32u);
 		return m_indirect_packet.data();
 	};
-	if (const auto* write = m_pipeline->FindPendingWrite(address, bytes);
-	    write && write->known && write->address <= address && address + bytes <= write->address + write->size) {
+	const auto* write = m_pipeline->FindPendingWrite(address, bytes);
+	if (write && write->known && write->address <= address && address + bytes <= write->address + write->size) {
 		m_indirect_stage.resize(bytes / sizeof(uint32_t));
 		std::memcpy(m_indirect_stage.data(), write->Bytes() + (address - write->address), bytes);
 		m_pipeline->NoteQueueOrderedSequence(write->sequence);
@@ -2994,7 +3109,9 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 		if (!read->words.empty()) return staged_packet(read->words.data());
 		read.reset();
 	}
-	const auto ordered = m_pipeline->OrderedSequence(address, address + bytes);
+	const auto ordered =
+	    write != nullptr ? m_pipeline->OrderedSequence(address, address + bytes)
+	                     : m_pipeline->BaseOrderedSequence();
 	auto& buffers = m_renderer.GetBufferCache();
 	if (m_pipeline->m_executed.Load() < ordered) {
 		read = std::make_shared<Pm4Execution::RegisterRead>();
