@@ -6,6 +6,7 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics {
 
@@ -35,8 +36,19 @@ public:
 		return found != m_misses.end() && found->second == generation;
 	}
 
+	void NoteExactPair(uint64_t key) {
+		const std::lock_guard lock(m_mutex);
+		m_exact_pairs.insert(key);
+		if (m_misses.erase(key) != 0) {
+			m_count.store(m_misses.size(), std::memory_order_release);
+		}
+	}
+
 	void Record(uint64_t key, uint64_t generation) {
 		const std::lock_guard lock(m_mutex);
+		if (m_exact_pairs.contains(key)) {
+			return;
+		}
 		m_misses.insert_or_assign(key, generation);
 		m_count.store(m_misses.size(), std::memory_order_release);
 	}
@@ -46,6 +58,7 @@ public:
 	void Clear() {
 		const std::lock_guard lock(m_mutex);
 		m_misses.clear();
+		m_exact_pairs.clear();
 		m_count.store(0, std::memory_order_release);
 		m_generation.fetch_add(1, std::memory_order_acq_rel);
 	}
@@ -60,6 +73,7 @@ private:
 
 	mutable std::mutex                     m_mutex;
 	std::unordered_map<uint64_t, uint64_t> m_misses;
+	std::unordered_set<uint64_t>           m_exact_pairs;
 	std::atomic<size_t>                    m_count {0};
 	std::atomic<uint64_t>                  m_generation {0};
 };

@@ -6298,6 +6298,17 @@ uint64_t PipelineCache::ExactMissKey(const DrawRenderState& state) {
 	                                std::span(vertex).first(stages.size()));
 }
 
+uint64_t PipelineCache::ExactMissKey(const std::array<const ShaderModule*, 4>& stages) noexcept {
+	const uint32_t          count = stages[1] != nullptr || stages[2] != nullptr ? 3u : 1u;
+	std::array<uint64_t, 3> vertex {};
+	for (uint32_t i = 0; i < count; i++) {
+		vertex[i] = stages[i] != nullptr ? stages[i]->info.shader_hash : 0;
+	}
+	const auto* pixel = stages[3];
+	return ExactPipelineMisses::Key(pixel != nullptr ? pixel->info.shader_hash : 0,
+	                                std::span(vertex).first(count));
+}
+
 bool PipelineCache::KnownExactPipelineMiss(const DrawRenderState& state) const {
 	return !m_exact_misses.Empty() && m_exact_misses.Known(ExactMissKey(state));
 }
@@ -6306,16 +6317,22 @@ void PipelineCache::NoteExactPipelineMiss(const DrawRenderState& state, uint64_t
 	m_exact_misses.Record(ExactMissKey(state), generation);
 }
 
-void PipelineCache::NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) noexcept {
-	if (m_exact_misses.Empty()) {
-		return;
-	}
+void PipelineCache::NoteExactGraphicsPipeline(const std::array<const ShaderModule*, 4>& stages) {
 	for (const auto* stage: stages) {
 		if (stage != nullptr && stage->info.bindings.generic_graphics) {
 			return;
 		}
 	}
-	m_exact_misses.Invalidate();
+	m_exact_misses.NoteExactPair(ExactMissKey(stages));
+}
+
+void PipelineCache::NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) {
+	for (const auto* stage: stages) {
+		if (stage != nullptr && stage->info.bindings.generic_graphics) {
+			return;
+		}
+	}
+	m_exact_misses.NoteExactPair(ExactMissKey(stages));
 }
 
 bool PipelineCache::HasGenericGraphicsFallback(const DrawRenderState& state) {

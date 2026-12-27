@@ -5075,6 +5075,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		if (!stored) StorePipeline(key);
 		pipeline.stored = true;
 		if (created && !cache_hit) NoteCreatedPipeline(start);
+		NoteExactGraphicsPipeline(stages);
 	}
 #if defined(ANYPS5_KYTY)
 	const bool release =

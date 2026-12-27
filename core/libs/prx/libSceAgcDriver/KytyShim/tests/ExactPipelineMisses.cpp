@@ -131,6 +131,25 @@ void ConcurrentLookupsStayConsistent() {
 	Check(wrong.load() == 0, "a key that was never recorded must never be reported as a miss");
 }
 
+void KnownExactPairIsNotPoisonedByOneMiss() {
+	ExactPipelineMisses misses;
+	const std::array<uint64_t, 1> vertex {0x7777};
+	const std::array<uint64_t, 1> other_vertex {0x8888};
+	const auto                    exact_key = ExactPipelineMisses::Key(0x6666, vertex);
+	const auto                    miss_key  = ExactPipelineMisses::Key(0x6666, other_vertex);
+	misses.Record(exact_key, misses.Generation());
+	Check(misses.Known(exact_key), "a pair without an exact pipeline must record its miss");
+	misses.NoteExactPair(exact_key);
+	Check(!misses.Known(exact_key), "noting an exact pipeline must clear any prior miss for that pair");
+	misses.Record(exact_key, misses.Generation());
+	Check(!misses.Known(exact_key), "a single variant miss must not poison a pair that has an exact pipeline");
+	misses.Record(miss_key, misses.Generation());
+	Check(misses.Known(miss_key), "a distinct pair without an exact pipeline must still record its miss");
+	misses.Clear();
+	misses.Record(exact_key, misses.Generation());
+	Check(misses.Known(exact_key), "clearing the cache must also clear known exact pairs");
+}
+
 }
 
 int main() {
@@ -139,6 +158,7 @@ int main() {
 	StaleRecordDoesNotHideANewPipeline();
 	KeysFollowTheShaderCombination();
 	ConcurrentLookupsStayConsistent();
+	KnownExactPairIsNotPoisonedByOneMiss();
 	if (g_failures != 0) return 1;
 	std::printf("kyty_shim_exact_pipeline_misses: ok\n");
 	return 0;

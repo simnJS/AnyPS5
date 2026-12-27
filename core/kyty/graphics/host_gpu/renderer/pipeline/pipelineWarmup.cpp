@@ -201,7 +201,12 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 				}
 				stages[i] = found->second;
 			}
-			if (SampledDescriptorBudgetFits(stages)) CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
+			if (SampledDescriptorBudgetFits(stages)) {
+				CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
+				if (node.second.pipeline != nullptr) {
+					NoteExactGraphicsPipeline(stages);
+				}
+			}
 		});
 	}
 	for (const auto* module: modules | std::views::values) {
@@ -380,6 +385,9 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 		stages[i] = found->second;
 	}
 	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	if (pipeline.pipeline != nullptr) {
+		NoteExactGraphicsPipeline(stages);
+	}
 	return true;
 }
 

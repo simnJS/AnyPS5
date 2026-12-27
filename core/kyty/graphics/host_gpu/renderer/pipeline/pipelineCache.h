@@ -732,6 +732,7 @@ public:
 	}
 	[[nodiscard]] uint64_t ExactMissGeneration() const noexcept { return m_exact_misses.Generation(); }
 	[[nodiscard]] static uint64_t ExactMissKey(const DrawRenderState& state);
+	[[nodiscard]] static uint64_t ExactMissKey(const std::array<const ShaderModule*, 4>& stages) noexcept;
 	[[nodiscard]] bool KnownExactPipelineMiss(const DrawRenderState& state) const;
 	void NoteExactPipelineMiss(const DrawRenderState& state, uint64_t generation);
 #if defined(ANYPS5_KYTY)
@@ -1033,7 +1034,8 @@ private:
 	Pipeline* GetGraphicsPipelineImpl(const CommandBuffer& command, const DrawRenderState& state,
 	                                  const DrawTargets& targets, bool allow_async, bool native_bindings,
 	                                  GraphicsReadyMode ready_mode, MeshLayerWindow layer_window);
-	void NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) noexcept;
+	void NoteExactGraphicsPipeline(const std::array<const ShaderModule*, 4>& stages);
+	void NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages);
 	bool ResolveGraphicsPrograms(const HW::Context& context, const HW::UserConfig& user_config,
 	                             const HW::Shader& shaders, DrawRenderState& state,
 	                             ProgramResolution* ahead, GraphicsProgramMode mode = GraphicsProgramMode::PreferExact);
