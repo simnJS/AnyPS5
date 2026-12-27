@@ -700,6 +700,8 @@ public:
 	                                                     ShaderComputeInputInfo& input_info, bool& queued);
 	static void NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& write);
 	static void RetireAheadGuestWrites(uint64_t executed);
+	[[nodiscard]] static uint64_t AheadGuestWriteSweepsForTest() noexcept;
+	[[nodiscard]] static size_t   AheadGuestWriteCountForTest() noexcept;
 	[[nodiscard]] static uint64_t AheadWritesSequence();
 	static void SyncAheadWrites(uint64_t sequence);
 	static void BeginAheadThread(uint32_t slot);

@@ -13,11 +13,13 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -311,6 +313,109 @@ void Probe(GraphicContext& graphics) {
 	Require(sceKernelMunmap(code, 4 * Page) == 0, "could not unmap synthetic guest memory");
 }
 
+void RetireAheadGuestWritesAmortizesUnpublishedSweeps() {
+	std::string err;
+	std::thread worker([&] {
+		try {
+			std::vector<std::shared_ptr<std::atomic_bool>> pubs;
+			pubs.reserve(700);
+			const uint32_t value = 0x12345678u;
+			for (uint64_t i = 0; i < 400u; ++i) {
+				auto pub = std::make_shared<std::atomic_bool>(false);
+				pubs.push_back(pub);
+				GpuGuestWrite write {};
+				write.address      = 0x10000000ull + i * 4096u;
+				write.bytes        = 4u;
+				write.immediate[0] = value;
+				write.publication  = pub;
+				write.known        = true;
+				PipelineCache::NoteAheadGuestWrite(i + 1u, write);
+			}
+			for (int i = 0; i < 200; ++i) {
+				PipelineCache::RetireAheadGuestWrites(0u);
+			}
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 1u,
+			        "expected exactly 1 sweep across 200 calls with 400 unpublished writes");
+			Require(PipelineCache::AheadGuestWriteCountForTest() == 400u,
+			        "expected 400 live writes after unpublished sweep");
+
+			GpuGuestWrite seq_write {};
+			seq_write.address      = 0x20000000ull;
+			seq_write.bytes        = 4u;
+			seq_write.immediate[0] = value;
+			seq_write.known        = true;
+			PipelineCache::NoteAheadGuestWrite(500u, seq_write);
+			for (int i = 0; i < 50; ++i) {
+				PipelineCache::RetireAheadGuestWrites(499u);
+			}
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 1u,
+			        "swept before sequenced write reached executed sequence");
+			Require(PipelineCache::AheadGuestWriteCountForTest() == 401u,
+			        "retired unpublished sequenced write early");
+
+			PipelineCache::RetireAheadGuestWrites(500u);
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 2u,
+			        "did not sweep immediately when sequenced write became due");
+			Require(PipelineCache::AheadGuestWriteCountForTest() == 400u,
+			        "did not retire due sequenced write");
+			for (int i = 0; i < 10; ++i) {
+				PipelineCache::RetireAheadGuestWrites(501u);
+			}
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 2u,
+			        "swept again after last sequenced write was retired");
+
+			for (size_t i = 1; i < 400u; ++i) {
+				pubs[i]->store(true, std::memory_order_release);
+			}
+			for (uint64_t i = 0; i < 257u; ++i) {
+				auto pub = std::make_shared<std::atomic_bool>(false);
+				pubs.push_back(pub);
+				GpuGuestWrite write {};
+				write.address      = 0x30000000ull + i * 4096u;
+				write.bytes        = 4u;
+				write.immediate[0] = value;
+				write.publication  = pub;
+				write.known        = true;
+				PipelineCache::NoteAheadGuestWrite(502u + i, write);
+			}
+			PipelineCache::RetireAheadGuestWrites(800u);
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 3u,
+			        "did not sweep when crossing grown sweep threshold");
+			Require(PipelineCache::AheadGuestWriteCountForTest() == 258u,
+			        "did not reclaim all 399 settled mid-queue entries on growth sweep");
+
+			for (auto& pub: pubs) {
+				pub->store(true, std::memory_order_release);
+			}
+			PipelineCache::RetireAheadGuestWrites(800u);
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 3u,
+			        "unnecessarily swept while draining settled entries from front");
+			Require(PipelineCache::AheadGuestWriteCountForTest() == 0u,
+			        "did not drain all settled entries from front");
+
+			for (uint64_t i = 0; i < 257u; ++i) {
+				auto pub = std::make_shared<std::atomic_bool>(false);
+				GpuGuestWrite write {};
+				write.address      = 0x40000000ull + i * 4096u;
+				write.bytes        = 4u;
+				write.immediate[0] = value;
+				write.publication  = pub;
+				write.known        = true;
+				PipelineCache::NoteAheadGuestWrite(900u + i, write);
+			}
+			PipelineCache::RetireAheadGuestWrites(800u);
+			Require(PipelineCache::AheadGuestWriteSweepsForTest() == 4u,
+			        "did not shrink sweep threshold back to baseline after queue drained");
+			Require(PipelineCache::AheadGuestWriteCountForTest() == 257u,
+			        "lost unpublished writes during post-shrink sweep");
+		} catch (const std::exception& error) {
+			err = error.what();
+		}
+	});
+	worker.join();
+	Require(err.empty(), err.c_str());
+}
+
 }
 
 extern "C" int RunKytySubmitAheadTest() {
@@ -326,6 +431,7 @@ extern "C" int RunKytySubmitAheadTest() {
 			return required ? 1 : 77;
 		}
 		Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
+		RetireAheadGuestWritesAmortizesUnpublishedSweeps();
 		Probe(gpu.graphics);
 		std::printf("%s: ok\n", Name);
 		return 0;

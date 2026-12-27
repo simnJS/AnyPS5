@@ -267,7 +267,14 @@ struct AheadGuestWrites {
 	static constexpr size_t   SweepSize  = 256;
 	std::deque<Write>                                           writes;
 	std::unique_ptr<std::array<uint32_t, size_t {1} << FilterBits>> filter;
-	size_t                                                      sequenced = 0;
+	size_t                                                      sequenced       = 0;
+	uint64_t                                                    next_sequenced  = UINT64_MAX;
+	size_t                                                      next_sweep_size = SweepSize;
+	uint64_t                                                    sweep_count     = 0;
+
+	static size_t NextSweepThreshold(size_t live) noexcept {
+		return live <= SweepSize ? SweepSize : live + std::max(SweepSize, live / 2u);
+	}
 
 	static size_t Slot(uint64_t page) {
 		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
@@ -6038,7 +6045,10 @@ void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& 
 		write.owned = std::make_shared<std::vector<uint32_t>>(guest.Words().begin(), guest.Words().end());
 	}
 	state.Count(write, 1);
-	if (!write.publication) state.sequenced++;
+	if (!write.publication) {
+		state.sequenced++;
+		state.next_sequenced = std::min(state.next_sequenced, sequence);
+	}
 }
 
 void PipelineCache::BeginAheadThread(uint32_t slot) {
@@ -6105,20 +6115,51 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
 	if (!t_pipeline_scratch) return;
 	auto& state = t_pipeline_scratch->ahead_guest_writes;
+	if (state.writes.empty()) return;
 	const auto retire = [&state](const AheadGuestWrites::Write& write) {
 		state.Count(write, -1);
 		if (!write.publication) state.sequenced--;
 	};
+	bool popped           = false;
+	bool popped_sequenced = false;
 	while (!state.writes.empty() && state.writes.front().Published(executed)) {
+		if (!state.writes.front().publication) popped_sequenced = true;
 		retire(state.writes.front());
 		state.writes.pop_front();
+		popped = true;
 	}
-	if (state.sequenced == 0 && state.writes.size() <= AheadGuestWrites::SweepSize) return;
+	if (popped) {
+		state.next_sweep_size =
+		    std::min(state.next_sweep_size, AheadGuestWrites::NextSweepThreshold(state.writes.size()));
+	}
+	if (state.sequenced == 0) {
+		state.next_sequenced = UINT64_MAX;
+	}
+	const bool sequenced_due =
+	    state.sequenced != 0 && (popped_sequenced || executed >= state.next_sequenced);
+	if (!sequenced_due && state.writes.size() <= state.next_sweep_size) return;
+	state.sweep_count++;
+	uint64_t min_sequenced = UINT64_MAX;
 	std::erase_if(state.writes, [&](const AheadGuestWrites::Write& write) {
-		if (!write.Published(executed)) return false;
-		retire(write);
-		return true;
+		if (write.Published(executed)) {
+			retire(write);
+			return true;
+		}
+		if (!write.publication && write.sequence < min_sequenced) {
+			min_sequenced = write.sequence;
+		}
+		return false;
 	});
+	state.next_sequenced  = state.sequenced != 0 ? min_sequenced : UINT64_MAX;
+	state.next_sweep_size = AheadGuestWrites::NextSweepThreshold(state.writes.size());
+}
+
+uint64_t PipelineCache::AheadGuestWriteSweepsForTest() noexcept {
+	return t_pipeline_scratch ? t_pipeline_scratch->ahead_guest_writes.sweep_count : 0u;
+}
+
+size_t PipelineCache::AheadGuestWriteCountForTest() noexcept {
+	return t_pipeline_scratch ? t_pipeline_scratch->ahead_guest_writes.writes.size() : 0u;
 }
 
 const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
