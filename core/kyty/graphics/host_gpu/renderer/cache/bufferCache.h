@@ -363,6 +363,7 @@ public:
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
+	void DropWaitLabels(uint64_t address, uint64_t bytes);
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
@@ -493,9 +494,10 @@ private:
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
 		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
-		if (!m_wait_labels.empty()) {
-			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
-			                    m_wait_labels.lower_bound(vaddr + size));
+		if (size != 0 && m_wait_label_count != 0) {
+			const uint64_t begin = vaddr >= 3u ? vaddr - 3u : 0u;
+			const uint64_t end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+			(void)EraseWaitLabelWords(begin, end);
 		}
 		if (m_trace_writers && size != 0) {
 			std::lock_guard lock(m_readback_state_mutex);
@@ -546,7 +548,14 @@ private:
 	mutable std::mutex                                m_readback_state_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
 	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
-	std::map<uint64_t, uint64_t> m_wait_labels;
+	struct WaitLabelRange {
+		uint64_t end  = 0;
+		uint64_t tick = 0;
+	};
+	std::array<std::map<uint64_t, WaitLabelRange>, 4> m_wait_labels;
+	size_t                                            m_wait_label_count    = 0;
+	uint64_t                                          m_wait_label_min_tick = UINT64_MAX;
+	bool EraseWaitLabelWords(uint64_t begin, uint64_t end);
 	struct TraceWriters {
 		RangeSet shader;
 		RangeSet immediate;

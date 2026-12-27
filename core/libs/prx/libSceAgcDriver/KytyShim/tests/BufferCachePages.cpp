@@ -88,6 +88,30 @@ struct BufferCacheTestAccess {
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
 	}
+
+	static size_t WaitLabelEntryCount(const BufferCache& cache) {
+		return cache.m_wait_label_count;
+	}
+
+	static bool HasWaitLabel(const BufferCache& cache, uint64_t addr) {
+		const auto& map = cache.m_wait_labels[addr & 3u];
+		auto        it  = map.upper_bound(addr);
+		if (it == map.begin()) return false;
+		--it;
+		return it->first <= addr && addr < it->second.end && ((addr - it->first) & 3u) == 0u;
+	}
+
+	static uint64_t WaitLabelMinTick(const BufferCache& cache) {
+		return cache.m_wait_label_min_tick;
+	}
+
+	static void NoteWrite(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.NoteWrite(vaddr, size);
+	}
+
+	static void ExpireWaitLabels(BufferCache& cache, CommandBuffer& command) {
+		cache.RecordMirrorCopies(command);
+	}
 };
 
 }
@@ -1013,6 +1037,123 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
 			renderer.UnmapMemory(label_pages, 2 * Page);
 		}
+	}
+	if (failures == 0) {
+		const auto page = BlockAt(address, 2) + 9 * Page;
+		const char* err = nullptr;
+		if (!renderer.MapMemory(page, 2 * Page)) {
+			err = "could not map pages for wait-label range test";
+		} else {
+			buffers.InvalidateMemory(page, 2 * Page, false);
+			(void)buffers.ObtainRange(page, Page, false, false);
+			const auto base_tick = scheduler.CurrentTick();
+			const size_t before_entries = BufferCacheTestAccess::WaitLabelEntryCount(buffers);
+			buffers.NoteWaitLabel(page, 256, base_tick);
+			buffers.NoteWaitLabel(page + 256, 256, base_tick);
+			if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 1) {
+				err = "adjacent wait-label ranges with the same tick did not coalesce into one entry";
+			}
+			if (err == nullptr) {
+				buffers.NoteWaitLabel(page + 128, 64, base_tick + 1);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 3) {
+					err = "overwriting the middle of a wait-label range with a newer tick did not split into three entries";
+				}
+			}
+			if (err == nullptr) {
+				buffers.DropWaitLabels(page + 128, 6);
+				if (BufferCacheTestAccess::HasWaitLabel(buffers, page + 128) ||
+				    BufferCacheTestAccess::HasWaitLabel(buffers, page + 132) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 136)) {
+					err = "overlapping DropWaitLabels(page+128, 6) did not drop exactly words +128 and +132";
+				}
+				buffers.DropWaitLabels(page + 137, 3);
+				if (err == nullptr &&
+				    (BufferCacheTestAccess::HasWaitLabel(buffers, page + 136) ||
+				     !BufferCacheTestAccess::HasWaitLabel(buffers, page + 140))) {
+					err = "overlapping DropWaitLabels(page+137, 3) did not drop exactly word +136";
+				}
+			}
+			if (err == nullptr) {
+				BufferCacheTestAccess::NoteWrite(buffers, page + 64, 4);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 4) {
+					err = "partial NoteWrite inside a wait-label range did not split cleanly";
+				}
+			}
+			if (err == nullptr) {
+				buffers.DropWaitLabels(page, 512);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries ||
+				    (before_entries == 0 && BufferCacheTestAccess::WaitLabelMinTick(buffers) != UINT64_MAX)) {
+					err = "DropWaitLabels did not clear all test wait-label entries";
+				}
+			}
+			if (err == nullptr) {
+				buffers.NoteWaitLabel(page, 64, base_tick);
+				buffers.NoteWaitLabel(page + 5, 4, base_tick + 1);
+				BufferCacheTestAccess::NoteWrite(buffers, page + 32, 4);
+				if (BufferCacheTestAccess::HasWaitLabel(buffers, page + 32) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 36) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 5)) {
+					err = "mixed-alignment NoteWrite missed encompassing wait-label range";
+				}
+				buffers.DropWaitLabels(page, 64);
+				if (err == nullptr && BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries) {
+					err = "mixed-alignment DropWaitLabels did not clear all lanes";
+				}
+			}
+			if (err == nullptr) {
+				buffers.NoteWaitLabel(page, 8, base_tick);
+				buffers.NoteWaitLabel(page + 12, 8, base_tick);
+				buffers.NoteWaitLabel(page + 9, 4, base_tick + 1);
+				buffers.NoteWaitLabel(page + 4, 12, base_tick);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 2 ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 16) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 9)) {
+					err = "mixed-alignment NoteWaitLabel merge left duplicate or overlapping entries";
+				}
+				buffers.DropWaitLabels(page, 64);
+			}
+			if (err == nullptr) {
+				const uint32_t v_keep = 0x13572468u;
+				const uint32_t v_skip = 0x24681357u;
+				const uint32_t zero   = 0;
+				Libs::LibKernel::Memory::TryWriteBacking(page + 0x100, &zero, sizeof(zero));
+				Libs::LibKernel::Memory::TryWriteBacking(page + 0x104, &zero, sizeof(zero));
+				buffers.NoteGpuWrites(page, 64);
+				const auto t_old = scheduler.CurrentTick();
+				scheduler.DeferLabelWrite([] {}, page + 0x100, sizeof(v_keep), v_keep);
+				scheduler.DeferLabelWrite([] {}, page + 0x104, sizeof(v_skip), v_skip);
+				buffers.NoteWaitLabel(page + 0x100, 8, t_old);
+				buffers.MaterializeWaitLabels(page + 0x100, sizeof(uint32_t));
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 1) {
+					err = "partial MaterializeWaitLabels did not leave the untouched sibling word tracked";
+				}
+				scheduler.Flush();
+				const auto t_new = scheduler.CurrentTick();
+				buffers.NoteWaitLabel(page + 0x200, 64, t_new);
+				scheduler.DeferLabelWrite([] {}, page + 0x200, sizeof(v_keep), v_keep);
+				scheduler.Wait(t_old);
+				scheduler.WaitPriorityOperations(t_old);
+				BufferCacheTestAccess::ExpireWaitLabels(buffers, scheduler.Current());
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != 1 ||
+				    BufferCacheTestAccess::WaitLabelMinTick(buffers) < t_new) {
+					err = "RecordMirrorCopies did not expire old wait-label ranges while retaining newer ones";
+				}
+				buffers.DropWaitLabels(page + 0x200, 64);
+				scheduler.Flush();
+				scheduler.Wait(t_new);
+				scheduler.WaitPriorityOperations(t_new);
+				(void)BufferCacheTestAccess::Download(buffers, page + 0x100, 8);
+				uint32_t got_keep = 0;
+				if (err == nullptr &&
+				    (!Libs::LibKernel::Memory::TryReadBacking(page + 0x100, &got_keep, sizeof(got_keep)) ||
+				     got_keep != v_keep)) {
+					err = "partial MaterializeWaitLabels wrote the wrong value for the requested word";
+				}
+			}
+			renderer.UnmapMemory(page, 2 * Page);
+		}
+		failures += Report(err);
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
