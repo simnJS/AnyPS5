@@ -976,6 +976,8 @@ void EmitTableMode(EmitterState& state) {
 	state.table_bases.assign(plan.buffers.size(), 0);
 	state.table_lengths.assign(plan.buffers.size(), 0);
 	state.table_strides.assign(plan.buffers.size(), 0);
+	state.table_structured_bounds.assign(plan.buffers.size(), 0);
+	state.table_bounds.assign(plan.buffers.size(), {});
 	state.table_buffer_words.assign(plan.buffers.size(), 0);
 	for (size_t i = 0; i < plan.buffers.size(); ++i) {
 		const auto first      = plan.BufferDword(i);
@@ -984,12 +986,26 @@ void EmitTableMode(EmitterState& state) {
 		state.table_bases[i]  = Binary(state, spv::OpBitwiseOr, u64, base_low,
 		                               Binary(state, spv::OpShiftLeftLogical, u64, base_high, ConstantU32(state, 32)));
 		state.table_lengths[i] = load(first + 2);
-		state.table_strides[i] = load(first + 4);
+		const auto stride_word = load(first + 4);
+		state.table_strides[i] = Binary(state, spv::OpBitwiseAnd, TypeU32(state), stride_word,
+		                                ConstantU32(state, IR::BufferStrideMask));
+		const auto& buffer_info = program.info.buffers[i];
+		const bool  vector_access =
+		    i >= program.buffer_vector_access.size() || program.buffer_vector_access[i] != 0u;
+		if (vector_access && (buffer_info.packed_stride & (1u << 14u)) == 0u &&
+		    buffer_info.indirect_root == IR::BufferResource::NoIndirectBuffer &&
+		    buffer_info.indirect_resources.empty()) {
+			const auto structured_flag = Binary(state, spv::OpBitwiseAnd, TypeU32(state), stride_word,
+			                                    ConstantU32(state, IR::StructuredBufferBounds));
+			state.table_structured_bounds[i] =
+			    Binary(state, spv::OpINotEqual, TypeBool(state), structured_flag, ConstantU32(state, 0u));
+		}
 		if (i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 &&
 		    program.info.buffers[i].descriptor_format == Prospero::BufferFormat::kInvalid) {
 			state.table_buffer_words[i] = load(first + 3);
 		}
 	}
+	state.builder.BeginFunctionPrologue();
 }
 
 }

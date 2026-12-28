@@ -1751,6 +1751,21 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 
+add_test_executable(kyty_shim_table_dynamic_structured_bounds_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableDynamicStructuredBounds.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_table_dynamic_structured_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_table_dynamic_structured_bounds_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_table_dynamic_structured_bounds_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_table_dynamic_structured_bounds_tests)
+add_dependencies(kyty_shim_table_dynamic_structured_bounds_tests agc_frame_replay)
+add_test(NAME kyty_shim_table_dynamic_structured_bounds COMMAND kyty_shim_table_dynamic_structured_bounds_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_table_dynamic_structured_bounds PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_dynamic_structured_bounds: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_table_dynamic_structured_bounds APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
 add_test_executable(kyty_shim_generic_graphics_heap_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_generic_graphics_heap_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)

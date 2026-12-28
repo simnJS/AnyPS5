@@ -53,6 +53,7 @@ kyty_shim_loop_guard_marks	same device requirement as kyty_shim_depth_target_ali
 kyty_shim_exact_nonfault_readback	initializes RenderContext/GuestMirror while TestVulkanDevice::Initialize() leaves sparse=false, and llvmpipe lacks >= 64 GiB sparse mirror support
 kyty_shim_table_draw_words	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback (llvmpipe caps sparse address space at 2 GiB on Mesa 26.2)
 kyty_shim_table_dynamic_vfetch_draw	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
+kyty_shim_table_dynamic_structured_bounds	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
 kyty_shim_generic_graphics_heap	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
 kyty_shim_generic_graphics_tables	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
 kyty_shim_generic_graphics_pixel_ancillary	same RenderContext/GuestMirror 64 GiB sparse buffer requirement as kyty_shim_exact_nonfault_readback
