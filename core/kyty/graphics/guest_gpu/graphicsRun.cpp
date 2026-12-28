@@ -4616,7 +4616,10 @@ void CommandProcessor::ExecuteTriggerEvent(uint32_t event_type, uint32_t event_i
 			}
 			auto& queries = m_renderer.GetOcclusionQueries();
 			if (queries.Enabled()) {
-				queries.Dump(GetScheduler(), event_address);
+				const bool gpu_dirty =
+				    GuestRange {event_address, OcclusionCounters::DumpSize}.Valid() &&
+				    m_renderer.GetBufferCache().HasGpuDirtyBytes(event_address, OcclusionCounters::DumpSize);
+				queries.Dump(GetScheduler(), event_address, gpu_dirty);
 				break;
 			}
 			static std::once_flag warning_once;
